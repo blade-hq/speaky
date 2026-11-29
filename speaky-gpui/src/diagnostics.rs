@@ -2,10 +2,12 @@ use crate::{
     audio::{AudioRecorder, InputDevices},
     button,
     config::{AsrConfig, Config},
+    pipeline::RewriteDebug,
     Speaky, ACCENT, MUTED,
 };
 use gpui::{div, prelude::*, px, rgb, Context, Div};
 use std::{
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc,
@@ -21,6 +23,7 @@ pub(crate) struct Diagnostics {
     permission: Option<bool>,
     level: Arc<AtomicU32>,
     notice: String,
+    rewrite_debug: Option<(PathBuf, Result<RewriteDebug, String>)>,
 }
 
 impl Speaky {
@@ -206,5 +209,67 @@ impl Speaky {
             Some(false) => "麦克风权限 · 未开通",
             None => "麦克风权限 · 待检测",
         }
+    }
+
+    pub(super) fn rewrite_debug(&self, path: &Path, cx: &mut Context<Self>) -> Option<Div> {
+        let report = path.with_extension("debug.json");
+        if !Config::load().is_ok_and(|config| config.desktop.debug_mode) || !report.is_file() {
+            return None;
+        }
+        let selected = self
+            .diagnostics
+            .rewrite_debug
+            .as_ref()
+            .filter(|(selected_path, _)| selected_path == path);
+        let path = path.to_owned();
+        Some(
+            div()
+                .child(
+                    button(
+                        if selected.is_some() {
+                            "收起改写请求"
+                        } else {
+                            "查看改写请求"
+                        },
+                        false,
+                    )
+                    .id("show-rewrite-debug")
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        let debug = &mut view.diagnostics.rewrite_debug;
+                        if debug
+                            .as_ref()
+                            .is_some_and(|(selected_path, _)| selected_path == &path)
+                        {
+                            *debug = None;
+                        } else {
+                            let result = std::fs::read(&report)
+                                .map_err(|error| error.to_string())
+                                .and_then(|bytes| {
+                                    serde_json::from_slice(&bytes)
+                                        .map_err(|error| error.to_string())
+                                });
+                            *debug = Some((path.clone(), result));
+                        }
+                        cx.notify();
+                    })),
+                )
+                .when_some(selected, |panel, (_, result)| {
+                    let text = match result {
+                        Ok(debug) => format!(
+                            "模型：{}\n系统提示词：\n{}\n实际输入：\n{}{}",
+                            debug.model,
+                            debug.system,
+                            debug.input,
+                            debug
+                                .error
+                                .as_ref()
+                                .map(|error| format!("\n调用失败：{error}"))
+                                .unwrap_or_default(),
+                        ),
+                        Err(error) => format!("无法读取调试记录：{error}"),
+                    };
+                    panel.child(crate::settings::detail(text))
+                }),
+        )
     }
 }

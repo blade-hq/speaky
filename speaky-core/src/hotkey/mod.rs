@@ -26,7 +26,7 @@ pub fn escape_pressed() -> bool {
     false
 }
 #[cfg(windows)]
-pub use windows::{is_keyboard_key, is_modifier, WINDOWS_MODIFIERS};
+pub use windows::{is_keyboard_key, is_modifier, windows_physical_key, WINDOWS_MODIFIERS};
 
 pub struct HotkeyEvents {
     events: UnboundedReceiver<u32>,

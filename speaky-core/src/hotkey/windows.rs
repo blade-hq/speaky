@@ -14,8 +14,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyNameTextW, MapVirtualKeyW, RegisterHotKey, UnregisterHotKey,
-    VkKeyScanW, MAPVK_VK_TO_VSC_EX, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_F1,
-    VK_NUMPAD0,
+    VkKeyScanW, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN, VK_F1, VK_NUMPAD0,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, MAPVK_VK_TO_CHAR};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -23,6 +23,36 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP, MSG, PM_REMOVE,
     QS_ALLINPUT, QS_HOTKEY, WH_KEYBOARD_LL, WM_HOTKEY,
 };
+
+pub fn windows_physical_key(key: u8, flags: usize) -> u8 {
+    let right = flags & (1 << 24) != 0;
+    let scan = ((flags >> 16) & 0xff) as u32;
+    match key {
+        0x10 => match unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) } {
+            0xa1 => 0xa1,
+            _ => 0xa0,
+        },
+        0x11 => {
+            if right {
+                0xa3
+            } else {
+                0xa2
+            }
+        }
+        0x12 => {
+            if right {
+                0xa5
+            } else {
+                0xa4
+            }
+        }
+        // IMEs can report VK_PROCESSKEY while retaining the original scan code.
+        0xe5 => unsafe {
+            MapVirtualKeyW(scan | if right { 0xe000 } else { 0 }, MAPVK_VSC_TO_VK_EX) as u8
+        },
+        key => key,
+    }
+}
 
 struct RegisteredKey {
     shortcut: Shortcut,
@@ -431,6 +461,17 @@ impl Drop for GlobalHotkey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ime_scan_codes_and_extended_modifiers_keep_their_physical_identity() {
+        assert_eq!(windows_physical_key(0x11, 1 << 24), 0xa3);
+        assert_eq!(windows_physical_key(0x12, 0), 0xa4);
+        assert_eq!(windows_physical_key(0x10, 0x36 << 16), 0xa1);
+        assert_eq!(windows_physical_key(0xe5, 0x1e << 16), unsafe {
+            MapVirtualKeyW(0x1e, MAPVK_VSC_TO_VK_EX) as u8
+        });
+        assert_eq!(windows_physical_key(0xe5, (0x1d << 16) | (1 << 24)), 0xa3);
+    }
 
     #[test]
     fn standalone_modifier_fires_on_release_and_ignores_chords() {

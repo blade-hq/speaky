@@ -1,6 +1,8 @@
-use speaky_core::hotkey::{is_keyboard_key, is_modifier, Shortcut, WINDOWS_MODIFIERS};
+use speaky_core::hotkey::{
+    is_keyboard_key, is_modifier, windows_physical_key, Shortcut, WINDOWS_MODIFIERS,
+};
 use windows_sys::Win32::UI::{
-    Input::KeyboardAndMouse::{GetKeyState, MapVirtualKeyW, MAPVK_VSC_TO_VK_EX},
+    Input::KeyboardAndMouse::GetKeyState,
     WindowsAndMessaging::{
         MSG, WM_CHAR, WM_DEADCHAR, WM_KEYDOWN, WM_KEYUP, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN,
         WM_SYSKEYUP,
@@ -54,7 +56,7 @@ impl Keys {
         }
         let key = u8::try_from(message.wParam).ok()?;
         let flags = message.lParam as usize;
-        let key = physical_key(key, flags);
+        let key = windows_physical_key(key, flags);
         if !is_keyboard_key(key) {
             return None;
         }
@@ -113,36 +115,6 @@ pub(crate) fn is_keyboard_message(message: u32) -> bool {
     )
 }
 
-fn physical_key(key: u8, flags: usize) -> u8 {
-    let right = flags & (1 << 24) != 0;
-    let scan = ((flags >> 16) & 0xff) as u32;
-    match key {
-        0x10 => match unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) } {
-            0xa1 => 0xa1,
-            _ => 0xa0,
-        },
-        0x11 => {
-            if right {
-                0xa3
-            } else {
-                0xa2
-            }
-        }
-        0x12 => {
-            if right {
-                0xa5
-            } else {
-                0xa4
-            }
-        }
-        // IMEs can replace wParam with VK_PROCESSKEY but retain the physical scan code.
-        0xe5 => unsafe {
-            MapVirtualKeyW(scan | if right { 0xe000 } else { 0 }, MAPVK_VSC_TO_VK_EX) as u8
-        },
-        key => key,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,16 +165,5 @@ mod tests {
             Some(Shortcut::from_windows(0x09, 0).id())
         );
         assert!(keys.input(0x09, false, false).is_none());
-    }
-
-    #[test]
-    fn ime_scan_codes_and_extended_modifiers_keep_their_physical_identity() {
-        assert_eq!(physical_key(0x11, 1 << 24), 0xa3);
-        assert_eq!(physical_key(0x12, 0), 0xa4);
-        assert_eq!(physical_key(0x10, 0x36 << 16), 0xa1);
-        assert_eq!(physical_key(0xe5, 0x1e << 16), unsafe {
-            MapVirtualKeyW(0x1e, MAPVK_VSC_TO_VK_EX) as u8
-        });
-        assert_eq!(physical_key(0xe5, (0x1d << 16) | (1 << 24)), 0xa3);
     }
 }

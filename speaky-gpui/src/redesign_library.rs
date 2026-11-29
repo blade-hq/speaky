@@ -608,7 +608,7 @@ impl Speaky {
                 .child(detail(comparison.model.clone()))
                 .child(comparison.text.clone())
         }));
-        card = card.child(panel);
+        card = card.child(panel.children(self.rewrite_debug(&entry.path, cx)));
         card
     }
 

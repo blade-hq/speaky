@@ -7,7 +7,7 @@ use crate::{
     tray,
 };
 use speaky_core::{
-    audio::{AudioRecorder, VoiceActivity},
+    audio::{import_wav, AudioRecorder, VoiceActivity},
     config::{Config, RemoteService},
     drafts, engines, history,
     hotkey::{GlobalHotkey, HotkeyEvents, Shortcut},
@@ -59,7 +59,6 @@ const EDIT: usize = 9;
 const SAVE_EDIT: usize = 10;
 const STATUS: usize = 11;
 const BODY: usize = 12;
-const BACK: usize = 13;
 const ADDRESS: usize = 20;
 const MODEL: usize = 21;
 const KEY: usize = 22;
@@ -893,7 +892,7 @@ impl Window {
                 self.working = true;
                 self.status("正在保存导入的录音…");
                 let updates = self.updates.clone();
-                thread::spawn(move || updates.send(Event::Imported(files::import_wav(&path))));
+                thread::spawn(move || updates.send(Event::Imported(import_wav(&path))));
             }
             Ok(None) => {}
             Err(error) => self.status(error),
@@ -1756,9 +1755,6 @@ impl Window {
                         self.status(error.to_string());
                     }
                 }
-            }
-            BACK if !self.auxiliary_busy => {
-                self.show_panel(Panel::History);
             }
             DETECT => self.check_service(true),
             FETCH_MODELS => self.choose_model(),

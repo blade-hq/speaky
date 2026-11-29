@@ -1,5 +1,6 @@
 //! The final ASR -> durable original -> optional rewrite sequence shared by both clients.
 use crate::{config::Config, drafts, engines, history, polish, session, terms};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const NO_RECOGNIZED_TEXT: &str = "未识别到文字。";
@@ -7,6 +8,14 @@ pub const NO_RECOGNIZED_TEXT: &str = "未识别到文字。";
 pub struct Transcript {
     pub text: String,
     pub notice: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct RewriteDebug {
+    pub model: String,
+    pub system: String,
+    pub input: String,
+    pub error: Option<String>,
 }
 
 pub fn transcribe_saved(config: &Config, path: &Path) -> Result<Transcript, String> {
@@ -68,9 +77,32 @@ pub fn organize_saved(
         .then_some(polish::Profile::Balanced);
     let prompt = profile.map_or_else(|| config.llm.custom_prompt.clone(), polish::Profile::prompt);
     let settings = config.llm.organizer_service();
+    let result = polish::organize_with_prompt(&settings, &prompt, source);
+    if config.desktop.debug_mode {
+        let key = settings.api_key.trim();
+        let redact = |value: &str| {
+            if key.is_empty() {
+                value.to_owned()
+            } else {
+                value.replace(key, "[REDACTED]")
+            }
+        };
+        let debug = RewriteDebug {
+            model: redact(settings.model.trim()),
+            system: redact(&prompt),
+            input: redact(source),
+            error: result.as_ref().err().map(|error| redact(error)),
+        };
+        let saved = serde_json::to_vec(&debug)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| drafts::write_atomically(&path.with_extension("debug.json"), &bytes));
+        if let Err(error) = saved {
+            log::warn!("Could not save rewrite debug details: {error}");
+        }
+    }
     let organized = drafts::Organized {
         source: source.into(),
-        text: polish::organize_with_prompt(&settings, &prompt, source)?,
+        text: result?,
         base_url: settings.base_url.clone(),
         model: settings.model.clone(),
         profile,
@@ -84,7 +116,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn successful_rewrite_preserves_audio_and_original_without_legacy_debug() {
+    fn successful_rewrite_preserves_audio_and_original_and_saves_opt_in_debug() {
         use std::{
             io::{BufRead, BufReader, Read, Write},
             net::TcpListener,
@@ -102,7 +134,6 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut config = Config::default();
         config.llm.enabled = true;
-        config.llm.learn_preferences = true;
         config.desktop.debug_mode = true;
         config.llm.openai.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         config.llm.openai.model = "test-rewriter".into();
@@ -158,7 +189,11 @@ mod tests {
                 .unwrap();
         assert_eq!(organized.source, "明天下午两点开会");
         assert_eq!(organized.text, "明天下午两点开会。");
-        assert!(!path.with_extension("debug.json").exists());
+        let debug = std::fs::read_to_string(path.with_extension("debug.json")).unwrap();
+        assert!(!debug.contains("test-secret"));
+        let debug: RewriteDebug = serde_json::from_str(&debug).unwrap();
+        assert_eq!(debug.input, organized.source);
+        assert_eq!(debug.model, "test-rewriter");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -185,7 +220,10 @@ mod tests {
         assert_eq!(result.text, "原文");
         assert!(result.notice.contains("ASR 原文"));
         assert_eq!(std::fs::read(&path).unwrap(), b"original audio");
-        assert!(!path.with_extension("debug.json").exists());
+        let debug = std::fs::read_to_string(path.with_extension("debug.json")).unwrap();
+        assert!(!debug.contains("secret-key"));
+        assert!(debug.contains("[REDACTED]"));
+        assert!(debug.contains("原文"));
         assert!(!path.with_extension("polish.json").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }

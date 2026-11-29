@@ -148,6 +148,7 @@ impl SettingsPage {
 
 enum Preference {
     Theme(crate::theme::Theme),
+    DebugMode(bool),
     Shortcut(hotkey::Shortcut),
     #[cfg(windows)]
     FloatingButton(bool),
@@ -210,6 +211,7 @@ fn save(path: &Path, preference: &Preference) -> Result<(), String> {
     };
     match preference {
         Preference::Theme(theme) => yaml["appearance"]["theme"] = theme.id().into(),
+        Preference::DebugMode(enabled) => yaml["desktop"]["debug_mode"] = (*enabled).into(),
         #[cfg(windows)]
         Preference::Volc(input) => {
             if input.base_url.trim() != service_ui::VOLC_URL {
@@ -2418,6 +2420,7 @@ impl Speaky {
 
     fn organizer_section(&self, config: &Config, busy: bool, cx: &mut Context<Self>) -> Div {
         let llm = &config.llm;
+        let debug_mode = config.desktop.debug_mode;
         let service = llm.organizer_service();
         let hosted_on_autodl = autodl_api::is_base_url(&service.base_url);
         let checking = self.settings.polish_checking;
@@ -2494,6 +2497,21 @@ impl Speaky {
             "语音整理",
             [
                 setting_row("整理模型", Some(&summary), controls),
+                setting_row(
+                    "改写请求调试",
+                    None,
+                    div().child(
+                        button(if debug_mode { "已开启" } else { "已关闭" }, debug_mode)
+                            .id("organizer-debug-mode")
+                            .when(!busy, |control| {
+                                control.on_click(cx.listener(move |view, _, _, cx| {
+                                    view.apply_preference(Preference::DebugMode(!debug_mode), cx)
+                                }))
+                            }),
+                    ),
+                )
+                .border_t_1()
+                .border_color(rgb(BORDER())),
                 div().when(llm.enabled, |row| {
                     let mut actions = div().flex().gap_1();
                     #[cfg(any(target_os = "macos", windows))]

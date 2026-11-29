@@ -925,8 +925,3 @@
 @@ -91 +124 @@
 -            let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
 +            let monitor_dpi = window_dpi(hwnd) as f32;
---- a/src/platform.rs
-+++ b/src/platform.rs
-@@ -158 +158 @@
--            .inspect_err(|err| show_error("Failed to launch", err.to_string()))
-+            .inspect_err(|err| show_error("Failed to launch", format!("{err:#}")))
