@@ -1,11 +1,12 @@
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use speaky_core::hotkey::{is_keyboard_key, is_modifier, Shortcut, WINDOWS_MODIFIERS};
+use speaky_core::hotkey::{
+    is_keyboard_key, is_modifier, windows_physical_key, Shortcut, WINDOWS_MODIFIERS,
+};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     UI::{
-        Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VSC_TO_VK_EX},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             WM_CHAR, WM_DEADCHAR, WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY, WM_SYSCHAR, WM_SYSDEADCHAR,
@@ -19,6 +20,7 @@ const CAPTURE_ID: usize = 0x5350;
 pub(crate) enum CaptureEvent {
     Preview(Option<Shortcut>),
     Chosen(Shortcut),
+    IncompleteChord,
 }
 
 #[derive(Default)]
@@ -60,8 +62,16 @@ impl Keys {
             } else {
                 self.held &= !(1 << index);
             }
-        } else if down && self.candidate.is_none_or(|(vk, _)| is_modifier(vk)) {
-            return self.preview(key, self.modifiers());
+        } else if self.candidate.is_none_or(|(vk, _)| is_modifier(vk)) {
+            if down {
+                return self.preview(key, self.modifiers());
+            }
+            if self.held != 0 {
+                // Windows can deliver only the release for a key consumed by
+                // another global shortcut. Do not save its modifier as a tap.
+                self.candidate = None;
+                return Some(CaptureEvent::IncompleteChord);
+            }
         }
         if !down && self.candidate.is_some_and(|(vk, _)| vk == key) {
             return self
@@ -124,36 +134,6 @@ impl Drop for WindowCapture {
     }
 }
 
-fn physical_key(key: u8, flags: usize) -> u8 {
-    let right = flags & (1 << 24) != 0;
-    let scan = ((flags >> 16) & 0xff) as u32;
-    match key {
-        0x10 => match unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) } {
-            0xa1 => 0xa1,
-            _ => 0xa0,
-        },
-        0x11 => {
-            if right {
-                0xa3
-            } else {
-                0xa2
-            }
-        }
-        0x12 => {
-            if right {
-                0xa5
-            } else {
-                0xa4
-            }
-        }
-        // IMEs can report VK_PROCESSKEY while retaining the original scan code.
-        0xe5 => unsafe {
-            MapVirtualKeyW(scan | if right { 0xe000 } else { 0 }, MAPVK_VSC_TO_VK_EX) as u8
-        },
-        key => key,
-    }
-}
-
 unsafe extern "system" fn capture_proc(
     hwnd: HWND,
     message: u32,
@@ -167,7 +147,7 @@ unsafe extern "system" fn capture_proc(
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
             if let Ok(key) = u8::try_from(wparam.0) {
                 let flags = lparam.0 as usize;
-                let key = physical_key(key, flags);
+                let key = windows_physical_key(key, flags);
                 if is_keyboard_key(key) {
                     let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
                     let repeated = down && flags & (1 << 30) != 0;
@@ -206,5 +186,24 @@ mod tests {
         keys.input(0x14, true, false);
         assert!(matches!(keys.input(0x14, false, false),
             Some(CaptureEvent::Chosen(key)) if key.id() == "key:0:vk14"));
+    }
+
+    #[test]
+    fn unmatched_key_release_never_saves_the_chord_modifier() {
+        let mut keys = Keys::default();
+        assert!(matches!(
+            keys.input(0xa2, true, false),
+            Some(CaptureEvent::Preview(Some(_)))
+        ));
+        assert!(matches!(
+            keys.input(0x79, false, false),
+            Some(CaptureEvent::IncompleteChord)
+        ));
+        assert!(keys.input(0xa2, false, false).is_none());
+        keys.input(0xa2, true, false);
+        assert!(matches!(
+            keys.input(0xa2, false, false),
+            Some(CaptureEvent::Chosen(_))
+        ));
     }
 }

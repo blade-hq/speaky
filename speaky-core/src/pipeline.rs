@@ -1,7 +1,9 @@
 //! The final ASR -> durable original -> optional rewrite sequence shared by both clients.
-use crate::{config::Config, drafts, engines, history, polish, polish_preferences, session, terms};
+use crate::{config::Config, drafts, engines, history, polish, session, terms};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+pub const NO_RECOGNIZED_TEXT: &str = "未识别到文字。";
 
 pub struct Transcript {
     pub text: String,
@@ -17,6 +19,12 @@ pub struct RewriteDebug {
 }
 
 pub fn transcribe_saved(config: &Config, path: &Path) -> Result<Transcript, String> {
+    let source = transcribe_original(config, path)?;
+    Ok(rewrite_saved(config, path, source))
+}
+
+/// Decode the complete recording and save its original before any optional rewrite.
+pub fn transcribe_original(config: &Config, path: &Path) -> Result<String, String> {
     let wav = std::fs::read(path).map_err(|e| e.to_string())?;
     if session::is_silent_recording(&wav) {
         return Err(session::SILENT_INPUT.into());
@@ -30,11 +38,11 @@ pub fn transcribe_saved(config: &Config, path: &Path) -> Result<Transcript, Stri
     )
     .map_err(|e| e.to_string())?;
     if source.trim().is_empty() {
-        return Err("未识别到文字。".into());
+        return Err(NO_RECOGNIZED_TEXT.into());
     }
     // Do not call the LLM or inject text until the ASR original is durable.
     history::record(path, &source, engine.name()).map_err(|e| format!("保存转写结果失败：{e}"))?;
-    Ok(rewrite_saved(config, path, source))
+    Ok(source)
 }
 
 pub fn rewrite_saved(config: &Config, path: &Path, source: String) -> Transcript {
@@ -61,20 +69,18 @@ pub fn organize_saved(
     path: &Path,
     source: &str,
 ) -> Result<drafts::Organized, String> {
-    let profile = if !config.llm.custom_prompt.trim().is_empty() {
-        None
-    } else if config.llm.learns_preferences() {
-        Some(polish_preferences::load(&config.llm.openai)?.next_candidate())
-    } else {
-        Some(polish::Profile::Balanced)
-    };
+    let profile = config
+        .llm
+        .custom_prompt
+        .trim()
+        .is_empty()
+        .then_some(polish::Profile::Balanced);
     let prompt = profile.map_or_else(|| config.llm.custom_prompt.clone(), polish::Profile::prompt);
-    let settings = &config.llm.openai;
-    let result = polish::organize_with_prompt(settings, &prompt, source);
+    let settings = config.llm.organizer_service();
+    let result = polish::organize_with_prompt(&settings, &prompt, source);
     if config.desktop.debug_mode {
-        // Only these request fields are persisted; never serialize the service settings/headers.
+        let key = settings.api_key.trim();
         let redact = |value: &str| {
-            let key = settings.api_key.trim();
             if key.is_empty() {
                 value.to_owned()
             } else {
@@ -85,11 +91,14 @@ pub fn organize_saved(
             model: redact(settings.model.trim()),
             system: redact(&prompt),
             input: redact(source),
-            error: result.as_ref().err().map(|e| redact(e)),
+            error: result.as_ref().err().map(|error| redact(error)),
         };
-        let bytes = serde_json::to_vec_pretty(&debug).map_err(|e| e.to_string())?;
-        drafts::write_atomically(&path.with_extension("debug.json"), &bytes)
-            .map_err(|e| format!("保存调试记录失败：{e}"))?;
+        let saved = serde_json::to_vec(&debug)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| drafts::write_atomically(&path.with_extension("debug.json"), &bytes));
+        if let Err(error) = saved {
+            log::warn!("Could not save rewrite debug details: {error}");
+        }
     }
     let organized = drafts::Organized {
         source: source.into(),
@@ -107,7 +116,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn successful_rewrite_saves_three_independent_artifacts_and_redacted_debug() {
+    fn successful_rewrite_preserves_audio_and_original_and_saves_opt_in_debug() {
         use std::{
             io::{BufRead, BufReader, Read, Write},
             net::TcpListener,
@@ -156,6 +165,10 @@ mod tests {
             reader.read_exact(&mut body).unwrap();
             let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(request["model"], "test-rewriter");
+            assert_eq!(
+                request["messages"][0]["content"],
+                polish::Profile::Balanced.prompt()
+            );
             assert_eq!(request["messages"][1]["content"], "明天下午两点开会");
             assert!(std::fs::read_to_string(asr)
                 .unwrap()
