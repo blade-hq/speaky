@@ -44,8 +44,12 @@ if ((Get-FileHash -LiteralPath $GpuiCrate -Algorithm SHA256).Hash -ne $gpuiSha25
 $source = Join-Path $BuildDirectory ("source-" + [guid]::NewGuid().ToString('N').Substring(0, 12))
 [void](New-Item -ItemType Directory -Path $source, $TargetDirectory -Force)
 $archive = Join-Path $source 'source.tar'
-$buildInputs = @('Cargo.toml', 'Cargo.lock', 'README.md', 'resources', 'scripts',
-                 'speaky-core', 'speaky-gpui', 'speaky-win7')
+# Keep the local model helpers available when running from the build directory.
+$buildInputs = @('Cargo.toml', 'Cargo.lock', 'resources', 'speaky-core', 'speaky-gpui',
+                 'speaky-win7', 'scripts/asr-presets.json', 'scripts/win7-gpui',
+                 'scripts/local-models.ps1', 'scripts/local_models.py', 'scripts/gpu_worker.py',
+                 'scripts/serve_qwen_asr.py', 'scripts/sense_gpu.py', 'scripts/whisper_gpu.py',
+                 'scripts/whisper_gpu_bridge.dll')
 & git -C $root archive --format=tar "--output=$archive" HEAD -- @buildInputs
 if ($LASTEXITCODE -ne 0) { throw 'Could not archive the current source commit.' }
 & tar.exe -xf $archive -C $source

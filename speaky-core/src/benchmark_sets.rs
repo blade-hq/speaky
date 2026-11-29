@@ -29,15 +29,14 @@ pub fn load() -> Result<Vec<Dataset>, String> {
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("ASR-Tests"));
-    let dev_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ASR-Tests");
+    let dev_dir = parent
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "target"))
+        .and_then(Path::parent)
+        .map(|dir| dir.join("ASR-Tests"));
     let root = std::iter::once(packaged)
         .chain(app_dir)
-        .chain(
-            parent
-                .ancestors()
-                .any(|p| p.file_name().is_some_and(|n| n == "target"))
-                .then_some(dev_dir),
-        )
+        .chain(dev_dir)
         .find(|dir| dir.is_dir())
         .ok_or("请将本地测试集放入 Speaky 安装目录下的 ASR-Tests 文件夹。")?;
     load_from(&root)
