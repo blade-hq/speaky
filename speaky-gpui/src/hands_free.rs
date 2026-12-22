@@ -319,9 +319,12 @@ impl Speaky {
                                     .and_then(|t| t.insert(&text, v.mac_delivery_generation, cx))
                                 {
                                     Ok(msg) => return Ok(format!("{notice}{msg}")),
-                                    Err(_) => {
+                                    Err(error) => {
+                                        if error == mac_dictation::SECURE {
+                                            return Err(error);
+                                        }
                                         v.clipboard_fallback(&text, cx);
-                                        return Ok(v.status.clone());
+                                        return Ok(format!("{error} {}", v.status));
                                     }
                                 }
                             }

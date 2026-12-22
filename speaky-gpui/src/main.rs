@@ -932,15 +932,15 @@ impl Speaky {
                                     match target.insert(&text, mac_delivery_generation, cx) {
                                         Ok(notice) => status.push_str(notice),
                                         Err(error) => {
+                                            fallback = error != mac_dictation::SECURE;
                                             status.push_str(&error);
-                                            fallback = true;
                                         }
                                     }
                                 }
                                 Ok(None) => fallback = true,
                                 Err(error) => {
+                                    fallback = error != mac_dictation::SECURE;
                                     status.push_str(&error);
-                                    fallback = true;
                                 }
                             }
                         }
@@ -962,8 +962,15 @@ impl Speaky {
 
     fn clipboard_fallback(&mut self, text: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-        self.status = clipboard_notice::MESSAGE.into();
-        if let Err(error) = clipboard_notice::show(cx) {
+        let message = clipboard_notice::MESSAGE;
+        #[cfg(target_os = "macos")]
+        let message = if mac_dictation::has_access() {
+            message
+        } else {
+            "缺少辅助功能权限。转写已复制，请手动粘贴。"
+        };
+        self.status = message.into();
+        if let Err(error) = clipboard_notice::notify(cx, message) {
             self.status.push_str(&format!("（{error}）"));
         }
     }
@@ -1301,7 +1308,7 @@ impl Speaky {
         let external_help = if self.mac_dictation_access {
             "辅助功能已授权。点目标输入框，按快捷键开始，再按一次结束。"
         } else {
-            "当前 Speaky 尚未获得辅助功能权限。"
+            "尚未获辅助功能权限，只能复制，不能自动粘贴。"
         };
         let controls = card()
             .p_4()
@@ -1367,7 +1374,7 @@ impl Speaky {
         #[cfg(target_os = "macos")]
         let controls = controls.when(!self.mac_dictation_access, |controls| {
             controls.child(
-                button("打开辅助功能设置", false)
+                button("允许 Speaky 自动粘贴 · 打开辅助功能设置", false)
                     .id("open-mac-accessibility-settings")
                     .on_click(|_, _, cx| cx.open_url(mac_dictation::ACCESSIBILITY_SETTINGS)),
             )

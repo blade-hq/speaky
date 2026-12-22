@@ -9,7 +9,6 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
 use objc::{
     class, msg_send,
-    rc::StrongPtr,
     runtime::{Object, BOOL, YES},
     sel, sel_impl,
 };
@@ -41,12 +40,16 @@ extern "C" {
     fn AXUIElementGetTypeID() -> CFTypeID;
     fn AXUIElementGetPid(element: CFTypeRef, pid: *mut i32) -> i32;
     fn AXUIElementSetMessagingTimeout(element: CFTypeRef, timeout: f32) -> i32;
+    fn AXUIElementSetAttributeValue(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
+    ) -> i32;
     fn AXUIElementCopyAttributeValue(
         element: CFTypeRef,
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
-
 }
 
 pub(super) const ACCESSIBILITY_SETTINGS: &str =
@@ -119,24 +122,13 @@ impl Target {
         if !has_access() {
             return Err(ACCESSIBILITY.into());
         }
-        let field = focused_field(pid);
-        let role = field
-            .as_ref()
-            .and_then(|field| attribute(field, "AXRole"))
-            .and_then(|value| value.downcast::<CFString>());
-        let subrole = field
-            .as_ref()
-            .and_then(|field| attribute(field, "AXSubrole"))
-            .and_then(|value| value.downcast::<CFString>());
-        if subrole.is_some_and(|role| role.to_string() == "AXSecureTextField") {
-            return Err(SECURE.into());
+        let mut field = focused_field(pid);
+        let mut editable = editor(field.as_ref())?;
+        if !editable && enable_electron_accessibility(pid) {
+            field = focused_field(pid);
+            editable = editor(field.as_ref())?;
         }
-        if role.as_ref().is_some_and(|role| {
-            matches!(
-                role.to_string().as_str(),
-                "AXTextField" | "AXTextArea" | "AXComboBox"
-            )
-        }) {
+        if editable {
             return Ok(field.map(|field| Self {
                 pid,
                 field,
@@ -160,20 +152,23 @@ impl Target {
         Err(NO_EDITOR.into())
     }
 
-    fn current_target(&self) -> Option<CFType> {
-        if self.window_scope {
+    pub(super) fn require_current(&self) -> Result<(), String> {
+        if !has_access() {
+            return Err(ACCESSIBILITY.into());
+        }
+        if frontmost_pid() != Some(self.pid) || locked() {
+            return Err(FOCUS_CHANGED.into());
+        }
+        let field = focused_field(self.pid);
+        if secure(field.as_ref()) {
+            return Err(SECURE.into());
+        }
+        let current = if self.window_scope {
             focused_window(self.pid)
         } else {
-            focused_field(self.pid)
-        }
-    }
-
-    pub(super) fn require_current(&self) -> Result<(), String> {
-        if frontmost_pid() == Some(self.pid)
-            && self
-                .current_target()
-                .is_some_and(|field| field == self.field)
-        {
+            field
+        };
+        if current.is_some_and(|field| field == self.field) {
             Ok(())
         } else {
             Err(FOCUS_CHANGED.into())
@@ -192,7 +187,6 @@ impl Target {
         }
         // A successful AX setter can be ignored by custom text editors.
         // Deliver through the editor's regular paste command instead.
-        let cf_text = CFString::new(text);
         let expected = if self.window_scope {
             None
         } else {
@@ -209,56 +203,64 @@ impl Target {
         }
         down.set_flags(flags);
         up.set_flags(flags);
-        let mut clipboard = Pasteboard::put(&cf_text).ok_or(PASTE_FAILED)?;
         self.require_current()?;
+        let Some(mut clipboard) = Pasteboard::put(text) else {
+            return Ok("无法安全保存剪贴板原内容，转写已保存在历史中。");
+        };
+        let current = self.require_current();
         if !clipboard.is_current() {
-            return Err(PASTE_FAILED.into());
+            return Ok("剪贴板已更新，转写保存在历史中。");
         }
-        // After posting the key, the target can read the pasteboard at any
-        // time. Restore the old contents only when the new value is visible.
-        clipboard.restore_on_drop = false;
+        current?;
         down.post_to_pid(self.pid);
         up.post_to_pid(self.pid);
         let field = self.field.clone();
+        let text = text.to_owned();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |entity, cx| {
-            let mut confirmed = false;
-            if let Some(expected) = expected {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < deadline {
-                    if attribute(&field, "AXValue")
-                        .and_then(|value| value.downcast::<CFString>())
-                        .is_some_and(|value| value.to_string() == expected)
-                    {
-                        clipboard.restore_on_drop = true;
-                        confirmed = true;
-                        break;
-                    }
-                    if !clipboard.is_current() {
-                        break;
-                    }
-                    executor.timer(Duration::from_millis(100)).await;
+            let start = Instant::now();
+            let mut read = None;
+            let mut verdict = loop {
+                let observed = expected
+                    .as_ref()
+                    .and_then(|_| attribute(&field, "AXValue"))
+                    .and_then(|value| value.downcast::<CFString>())
+                    .map(|s| s.to_string());
+                if clipboard.was_read() && read.is_none() {
+                    read = Some(Instant::now());
                 }
+                if let Some(result) = settle(
+                    expected.as_ref(),
+                    observed.as_deref(),
+                    clipboard.is_current(),
+                    start.elapsed(),
+                    read.map(|t| t.elapsed()),
+                ) {
+                    break result;
+                }
+                executor.timer(Duration::from_millis(50)).await;
+            };
+            if verdict == Verdict::Manual && !clipboard.manual(&text) {
+                verdict = Verdict::Changed;
             }
-            let clipboard_unchanged = clipboard.is_current();
             drop(clipboard);
             let _ = entity.update(cx, |view, cx| {
                 if view.mac_delivery_generation != generation {
                     return;
                 }
-                if confirmed {
-                    view.status = "已输入到停止时的输入框。".into();
-                } else if clipboard_unchanged {
-                    // The transcript is already on the pasteboard. Rewriting it here
-                    // could race a copy the user makes after verification completes.
-                    view.status = crate::clipboard_notice::MESSAGE.into();
-                    if let Err(error) = crate::clipboard_notice::show(cx) {
-                        log::warn!("clipboard notice: {error}");
+                view.status = match verdict {
+                    Verdict::Confirmed => "已输入到停止时的输入框。".into(),
+                    Verdict::Read => {
+                        "应用已读取粘贴内容，无法核对正文。转写已保存在历史中。".into()
                     }
-                } else {
-                    view.status =
-                        "剪贴板已更新，已保留新内容。转写结果保存在历史中，请从历史复制。".into();
-                }
+                    Verdict::Changed => "剪贴板已更新，已保留新内容。转写结果保存在历史中。".into(),
+                    Verdict::Manual => {
+                        if let Err(error) = crate::clipboard_notice::show(cx) {
+                            log::warn!("clipboard notice: {error}");
+                        }
+                        crate::clipboard_notice::MESSAGE.into()
+                    }
+                };
                 cx.notify();
             });
         })
@@ -266,7 +268,7 @@ impl Target {
         Ok("正在确认输入结果…")
     }
 
-    fn expected_value(&self, transcript: &str) -> Option<String> {
+    fn expected_value(&self, transcript: &str) -> Option<(String, String)> {
         let value = attribute(&self.field, "AXValue")?
             .downcast::<CFString>()?
             .to_string();
@@ -294,7 +296,70 @@ impl Target {
         }
         units.splice(start..end, transcript.encode_utf16());
         let expected = String::from_utf16(&units).ok()?;
-        (expected != value).then_some(expected)
+        (expected != value).then_some((value, expected))
+    }
+}
+
+fn secure(field: Option<&CFType>) -> bool {
+    field
+        .and_then(|f| attribute(f, "AXSubrole"))
+        .and_then(|s| s.downcast::<CFString>())
+        .is_some_and(|s| s.to_string() == "AXSecureTextField")
+}
+
+fn editor(field: Option<&CFType>) -> Result<bool, String> {
+    if secure(field) {
+        return Err(SECURE.into());
+    }
+    let Some(field) = field else { return Ok(false) };
+    let flag = |key| {
+        attribute(field, key)
+            .and_then(|v| v.downcast::<CFBoolean>())
+            .map(|b| b == CFBoolean::true_value())
+    };
+    if flag("AXEnabled") == Some(false) {
+        return Err(NO_EDITOR.into());
+    }
+    if attribute(field, "AXRole")
+        .and_then(|v| v.downcast::<CFString>())
+        .is_some_and(|s| {
+            matches!(
+                s.to_string().as_str(),
+                "AXTextField" | "AXTextArea" | "AXComboBox"
+            )
+        })
+    {
+        return Ok(true);
+    }
+    // Some web editors are exposed as editable groups instead of text areas.
+    Ok(flag("AXEditable") == Some(true) && attribute(field, "AXSelectedTextRange").is_some())
+}
+
+fn enable_electron_accessibility(pid: i32) -> bool {
+    // Only ask an already-focused Electron process to expose its accessibility
+    // tree. This cannot grant Speaky macOS accessibility permission.
+    unsafe {
+        let app: *mut Object =
+            msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+        let url: *mut Object = msg_send![app, bundleURL];
+        let path: CFStringRef = msg_send![url, path];
+        if path.is_null() {
+            return false;
+        }
+        let path = CFString::wrap_under_get_rule(path).to_string();
+        if !std::path::Path::new(&path)
+            .join("Contents/Frameworks/Electron Framework.framework")
+            .is_dir()
+        {
+            return false;
+        }
+        let app = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid));
+        AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), 0.2);
+        AXUIElementSetAttributeValue(
+            app.as_CFTypeRef(),
+            CFString::new("AXManualAccessibility").as_concrete_TypeRef(),
+            CFBoolean::true_value().as_CFTypeRef(),
+        ) == 0
     }
 }
 
@@ -335,7 +400,6 @@ fn focused_field(pid: i32) -> Option<CFType> {
 fn focused_window(pid: i32) -> Option<CFType> {
     let app = unsafe { CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid)) };
     unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), 0.2) };
-    unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), 0.2) };
     attribute(&app, "AXFocusedWindow").or_else(|| {
         let field = focused_field(pid)?;
         let role = attribute(&field, "AXRole")?.downcast::<CFString>()?;
@@ -356,73 +420,8 @@ fn attribute(element: &CFType, name: &str) -> Option<CFType> {
     }
 }
 
-struct Pasteboard {
-    board: StrongPtr,
-    saved: StrongPtr,
-    change: isize,
-    restore_on_drop: bool,
-}
-
-impl Pasteboard {
-    fn put(text: &CFString) -> Option<Self> {
-        unsafe {
-            let board: *mut Object = msg_send![class!(NSPasteboard), generalPasteboard];
-            let initial: isize = msg_send![board, changeCount];
-            let items: *mut Object = msg_send![board, pasteboardItems];
-            let count: usize = msg_send![items, count];
-            let copies = StrongPtr::new(msg_send![class!(NSMutableArray), new]);
-            for index in 0..count {
-                let item: *mut Object = msg_send![items, objectAtIndex: index];
-                let copy = StrongPtr::new(msg_send![class!(NSPasteboardItem), new]);
-                let types: *mut Object = msg_send![item, types];
-                let type_count: usize = msg_send![types, count];
-                for index in 0..type_count {
-                    let kind: *mut Object = msg_send![types, objectAtIndex: index];
-                    let data: *mut Object = msg_send![item, dataForType: kind];
-                    if data.is_null() {
-                        return None;
-                    }
-                    let copied: BOOL = msg_send![*copy, setData: data forType: kind];
-                    if copied != YES {
-                        return None;
-                    }
-                }
-                let _: () = msg_send![*copies, addObject: *copy];
-            }
-            let change: isize = msg_send![board, changeCount];
-            if change != initial {
-                return None;
-            }
-            let change: isize = msg_send![board, clearContents];
-            let mut session = Self {
-                board: StrongPtr::retain(board),
-                saved: copies,
-                change,
-                restore_on_drop: true,
-            };
-            let kind = CFString::new("public.utf8-plain-text");
-            let written: BOOL = msg_send![board, setString: text.as_concrete_TypeRef() as *mut Object forType: kind.as_concrete_TypeRef() as *mut Object];
-            session.change = msg_send![board, changeCount];
-            (written == YES).then_some(session)
-        }
-    }
-
-    fn is_current(&self) -> bool {
-        let change: isize = unsafe { msg_send![*self.board, changeCount] };
-        self.change == change
-    }
-}
-
-impl Drop for Pasteboard {
-    fn drop(&mut self) {
-        if self.restore_on_drop && self.is_current() {
-            unsafe {
-                let _: isize = msg_send![*self.board, clearContents];
-                let _: BOOL = msg_send![*self.board, writeObjects: *self.saved];
-            }
-        }
-    }
-}
+mod pasteboard;
+use pasteboard::Pasteboard;
 
 impl Target {
     pub(super) fn snapshot(&self) -> Result<String, String> {
@@ -473,5 +472,74 @@ pub(super) fn locked() -> bool {
             .and_then(|v| v.downcast::<CFBoolean>())
             .is_some_and(|b| b == CFBoolean::true_value());
         locked
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Verdict {
+    Confirmed,
+    Read,
+    Changed,
+    Manual,
+}
+
+// A clipboard manager may be the first reader. Do not restore immediately
+// on a receipt. Observable unchanged text is stronger evidence than a read.
+fn settle(
+    expected: Option<&(String, String)>,
+    observed: Option<&str>,
+    owned: bool,
+    age: Duration,
+    read_age: Option<Duration>,
+) -> Option<Verdict> {
+    if let (Some((_, after)), Some(seen)) = (expected, observed) {
+        if seen == after {
+            return Some(Verdict::Confirmed);
+        }
+    }
+    if !owned {
+        return Some(Verdict::Changed);
+    }
+    if let Some(elapsed) = read_age {
+        let unchanged =
+            matches!((expected,observed),(Some((before,_)), Some(seen)) if seen==before);
+        if !unchanged {
+            return (elapsed >= Duration::from_millis(750)).then_some(Verdict::Read);
+        }
+    }
+    (age >= Duration::from_secs(2)).then_some(Verdict::Manual)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn verification_handles_slow_editors_without_false_notices() {
+        let early = Duration::from_millis(50);
+        let late = Duration::from_secs(2);
+        let expected = ("old".into(), "oldnew".into());
+        assert_eq!(settle(None, None, true, early, None), None);
+        assert_eq!(settle(None, None, true, early, Some(early)), None);
+        assert_eq!(
+            settle(None, None, true, late, Some(late)),
+            Some(Verdict::Read)
+        );
+        assert_eq!(settle(None, None, true, late, None), Some(Verdict::Manual));
+        assert_eq!(
+            settle(Some(&expected), Some("old"), true, late, Some(late)),
+            Some(Verdict::Manual)
+        );
+        assert_eq!(
+            settle(Some(&expected), Some("oldnew"), true, early, None),
+            Some(Verdict::Confirmed)
+        );
+        assert_eq!(
+            settle(Some(&expected), Some("oldNEW"), true, late, Some(late)),
+            Some(Verdict::Read)
+        );
+        assert_eq!(
+            settle(None, None, false, early, Some(early)),
+            Some(Verdict::Changed)
+        );
     }
 }
