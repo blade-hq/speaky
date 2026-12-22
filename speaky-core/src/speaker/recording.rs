@@ -17,7 +17,14 @@ impl RecordingTask {
 
     pub fn run(self, device: Option<&str>, wav: &[u8]) -> Result<String, String> {
         let pcm = crate::audio::AudioRecorder::recorded_frames(wav)?;
-        self.process(device, &pcm)
+        let score = self.process(device, &pcm)?;
+        if self != Self::Test {
+            return Ok(score);
+        }
+        let keyword = crate::hands_free::test_wake(device, &pcm)
+            .map(str::to_owned)
+            .unwrap_or_else(|error| format!("未能测试唤醒。{error}"));
+        Ok(format!("{keyword} {score}"))
     }
 
     /// Imported audio has no reliable device identity. Only the primary
@@ -52,19 +59,24 @@ impl RecordingTask {
             }
             Self::Test => {
                 let (original, current) = check(device, pcm)?;
+                if let Some(name) = device {
+                    // A guest can say a boundary word even when most of the
+                    // recording matches. Label the aggregate separately.
+                    let prior = if is_calibrated(name) {
+                        format!("，校准前 {original:.2}")
+                    } else {
+                        String::new()
+                    };
+                    return Ok(format!("「{name}」整段声纹相似度 {current:.2}{prior}。"));
+                }
                 let message = if current >= 0.52 {
-                    "匹配清晰"
+                    "整段声纹匹配清晰"
                 } else if current >= THRESHOLD {
-                    "匹配偏弱，请检查距离和底噪"
+                    "整段声纹匹配偏弱，请检查距离和底噪"
                 } else {
-                    "匹配较弱，请检查输入设备或校准"
+                    "整段声纹匹配较弱，请检查输入设备或校准"
                 };
-                Ok(match device {
-                    Some(name) => {
-                        format!("「{name}」{message}。相似度 {current:.2}，原声纹 {original:.2}。")
-                    }
-                    None => format!("{message}。与原声纹的相似度为 {original:.2}。"),
-                })
+                Ok(format!("{message}。与原声纹的相似度为 {original:.2}。"))
             }
         }
     }
@@ -88,6 +100,31 @@ mod tests {
     fn file_selection_cannot_calibrate_the_current_mic() {
         let result = RecordingTask::Calibrate.run_file(std::path::Path::new("does-not-exist"));
         assert_eq!(result.unwrap_err(), "请用当前麦克风录制校准语音。");
+    }
+
+    #[test]
+    #[ignore = "run scripts/test-hands-free.sh with local wake and speaker models installed"]
+    fn microphone_check_replay() {
+        let root = PathBuf::from(std::env::var_os("SPEAKY_PROFILE_TEST_DIR").unwrap());
+        assert_eq!(Config::config_dir(), root);
+        assert!(!enrolled());
+        let audio = |name: &str| std::fs::read(root.join(name)).unwrap();
+        let mic = Some("test mic");
+        RecordingTask::Enroll
+            .run(mic, &audio("reference.wav"))
+            .unwrap();
+        let saved = std::fs::read(profile_path()).unwrap();
+        for (file, expected) in [
+            ("both.wav", "普通唤醒和结束均通过"),
+            ("speech.wav", "未检测到唤醒词"),
+            ("first.wav", "唤醒通过，未检测到第二次"),
+        ] {
+            let result = RecordingTask::Test.run(mic, &audio(file)).unwrap();
+            assert!(result.starts_with(expected), "{file} {result}");
+        }
+        assert_eq!(saved, std::fs::read(profile_path()).unwrap());
+        assert!(!is_calibrated("test mic"));
+        assert!(drafts::list().is_empty());
     }
 
     #[test]

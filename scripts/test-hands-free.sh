@@ -18,6 +18,23 @@ sample 10 '卡巴斯基，先别发送，取消卡巴斯基'
 sample 13 '卡巴斯基，明天上午开会，卡巴斯基'
 sample 14 '卡巴斯基打开浏览器卡巴斯基'
 cargo test --locked -p speaky-core hands_free::tests::replay -- --ignored
+if test -f "$profile/speaker/campplus.onnx"; then
+  # Use the generic model only. Enroll a temporary synthetic voice, never
+  # read a real profile or write to its directory.
+  mkdir "$tmp/speaker"
+  ln -s "$profile/speaker/campplus.onnx" "$tmp/speaker/campplus.onnx"
+  sample 15 '卡巴斯基，现在测试麦克风，卡巴斯基'
+  sample 16 '今天在办公室讨论最近的工作安排，我们来检查一下声音是否清楚。'
+  sample 17 '卡巴斯基，现在测试麦克风，这次只说一遍。'
+  wav() {
+    ffmpeg -loglevel error -y -stream_loop "$1" -f s16le -ar 16000 -ac 1 -i "$tmp/0-170-$2.pcm" -af apad -t "$3" -bitexact "$tmp/$4.wav"
+  }
+  wav -1 16 32 reference
+  wav 0 15 8 both
+  wav 0 16 8 speech
+  wav 0 17 8 first
+  SPEAKY_PROFILE_TEST_DIR="$tmp" cargo test --locked -p speaky-core microphone_check_replay -- --ignored
+fi
 if [ "${1:-}" = --whisper ]; then
   export SPEAKY_PACKS_DIR="${SPEAKY_PACKS_DIR:-$profile/packs}"
   cargo test --locked -p speaky-core --features local-packs hands_free::tests::local_pack_replay -- --ignored --nocapture

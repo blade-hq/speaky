@@ -133,6 +133,46 @@ impl Detector {
     }
 }
 
+fn is_stop_word(word: &str) -> bool {
+    matches!(word, WAKE | "说完了卡巴斯基" | "完毕卡巴斯基")
+}
+
+/// Replay a microphone check through the ordinary local keyword path.
+/// Keep the speaker check separate so a rejected keyword is distinguishable
+/// from a missed one. Never open a listener, ASR session or desktop target.
+pub(crate) fn test_wake(device: Option<&str>, pcm: &[i16]) -> Result<&'static str, String> {
+    let mut verifier = crate::speaker::Verifier::for_device(device)?;
+    let mut detector = Detector::load(false)?;
+    let mut result = "未检测到唤醒词，请检查输入设备和环境噪声。";
+    for chunk in pcm.chunks(1040) {
+        verifier.push(chunk);
+        let Some((word, _)) = detector.feed(chunk) else {
+            continue;
+        };
+        if detector.ending {
+            if word == "取消卡巴斯基" {
+                return Ok("唤醒通过，检测到取消词。");
+            }
+            if is_stop_word(&word) {
+                return Ok(if verifier.matches(false) {
+                    "普通唤醒和结束均通过。"
+                } else {
+                    "唤醒通过，结束词的声纹未通过。"
+                });
+            }
+        } else if word == WAKE {
+            if verifier.matches(false) {
+                result = "唤醒通过，未检测到第二次「卡巴斯基」。";
+                verifier.clear();
+                detector = Detector::load(true)?;
+            } else {
+                result = "检测到唤醒词，声纹未通过。请单独说话或校准。";
+            }
+        }
+    }
+    Ok(result)
+}
+
 pub struct Listener {
     #[cfg(target_os = "macos")]
     rescue: Option<rescue::Rescue>,
@@ -452,11 +492,7 @@ impl Turn {
             self.spoken_stop = true;
             return Signal::Stop;
         }
-        if self.pending_end.is_none()
-            && hit.is_some_and(|(word, _)| {
-                matches!(word.as_str(), WAKE | "说完了卡巴斯基" | "完毕卡巴斯基")
-            })
-        {
+        if self.pending_end.is_none() && hit.is_some_and(|(word, _)| is_stop_word(&word)) {
             return self.request_stop();
         }
         if !self.heard && self.elapsed >= 5 * RATE {

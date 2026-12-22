@@ -170,10 +170,11 @@ impl Speaky {
     pub(super) fn profile_section(&self, busy: bool, cx: &mut Context<Self>) -> Div {
         let profile = &self.settings.profile;
         let enrolled = speaker::enrolled();
-        let recording = self
-            .recording
-            .as_ref()
-            .is_some_and(|r| matches!(r.destination, RecordingDestination::Profile(..)));
+        let active_task = self.recording.as_ref().and_then(|r| match r.destination {
+            RecordingDestination::Profile(task, ..) => Some(task),
+            _ => None,
+        });
+        let recording = active_task.is_some();
         let busy = busy || self.starting || self.unsaved.is_some() || self.diagnostics.checking;
         let title = if !enrolled {
             "未登记"
@@ -184,8 +185,13 @@ impl Speaky {
         };
         let mut controls = div().flex().items_center().gap_2().flex_wrap();
         let message;
-        if recording {
-            message = format!("请用平时的音量单独说话，还剩 {} 秒。", profile.remaining);
+        if let Some(task) = active_task {
+            let prompt = if task == RecordingTask::Test {
+                "请说「卡巴斯基，现在测试麦克风，卡巴斯基」"
+            } else {
+                "请用平时的音量单独说话"
+            };
+            message = format!("{prompt}，还剩 {} 秒。", profile.remaining);
             controls = controls.child(
                 button("取消", false)
                     .id("profile-cancel")
@@ -194,7 +200,12 @@ impl Speaky {
         } else if !speaker::available() {
             message = "需先安装本地 CAM++ 模型。".to_owned();
         } else {
-            message = "用自然音量连续说话。原录音保留在本机历史，不会转写。".to_owned();
+            message = if enrolled {
+                "测试时说「卡巴斯基，现在测试麦克风，卡巴斯基」。录音仅保存在本机历史。"
+            } else {
+                "用自然音量连续说话。原录音保留在本机历史，不会转写。"
+            }
+            .to_owned();
             let action =
                 |label: &'static str, id: &'static str, task: RecordingTask, primary: bool| {
                     button(label, primary)
