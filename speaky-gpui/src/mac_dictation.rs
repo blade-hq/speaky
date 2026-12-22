@@ -136,19 +136,20 @@ impl Target {
             field = focused_field(pid);
             editable = editor(field.as_ref())?;
         }
+        let bundle = bundle_id(pid).unwrap_or_default();
+        let terminal = terminal_bundle(&bundle);
         if editable {
             return Ok(field.map(|field| Self {
                 pid,
                 field,
                 window_scope: false,
-                terminal: false,
+                terminal,
             }));
         }
 
         // Herdr and WeChat can expose just a window, even with their input
         // areas focused. Retain the window's identity for the eventual paste.
-        let terminal = bundle_is(pid, "dev.herdr.app");
-        if terminal || bundle_is(pid, "com.tencent.xinWeChat") {
+        if matches!(bundle.as_str(), "dev.herdr.app" | "com.tencent.xinWeChat") {
             let field = focused_window(pid).ok_or(NO_EDITOR)?;
             return Ok(Some(Self {
                 pid,
@@ -190,8 +191,8 @@ impl Target {
         cx: &mut gpui::Context<crate::Speaky>,
     ) -> Result<&'static str, String> {
         self.require_current()?;
-        if self.terminal && text.chars().any(char::is_control) {
-            return Err("转写含有换行或控制字符，请从历史复制到终端。".into());
+        if self.terminal && !terminal_text_safe(text) {
+            return Err("转写含换行或控制字符，已阻止自动粘贴到终端。".into());
         }
         // A successful AX setter can be ignored by custom text editors.
         // Deliver through the editor's regular paste command instead.
@@ -379,16 +380,30 @@ fn enable_electron_accessibility(pid: i32) -> bool {
     }
 }
 
-fn bundle_is(pid: i32, identifier: &str) -> bool {
-    let identifier = CFString::new(identifier);
+fn bundle_id(pid: i32) -> Option<String> {
     unsafe {
         let app: *mut Object =
             msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
-        let actual: *mut Object = msg_send![app, bundleIdentifier];
-        let matches: BOOL =
-            msg_send![actual, isEqualToString: identifier.as_concrete_TypeRef() as *mut Object];
-        matches == YES
+        let id: CFStringRef = msg_send![app, bundleIdentifier];
+        (!id.is_null()).then(|| CFString::wrap_under_get_rule(id).to_string())
     }
+}
+
+// A terminal can expose an editable AXTextArea. Its normal paste command
+// may execute a line even though Speaky never sent a Return keystroke.
+fn terminal_bundle(bundle: &str) -> bool {
+    matches!(
+        bundle,
+        "dev.herdr.app"
+            | "com.apple.Terminal"
+            | "com.googlecode.iterm2"
+            | "com.mitchellh.ghostty"
+            | "dev.warp.Warp-Stable"
+    )
+}
+
+fn terminal_text_safe(text: &str) -> bool {
+    !text.chars().any(char::is_control)
 }
 
 fn frontmost_pid() -> Option<i32> {
@@ -530,6 +545,24 @@ fn settle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_terminal_text_area_gets_the_same_guard_as_a_terminal_window() {
+        for bundle in [
+            "dev.herdr.app",
+            "com.apple.Terminal",
+            "com.mitchellh.ghostty",
+            "com.googlecode.iterm2",
+            "dev.warp.Warp-Stable",
+        ] {
+            assert!(terminal_bundle(bundle));
+        }
+        assert!(!terminal_bundle("com.apple.TextEdit"));
+        assert!(terminal_text_safe("保留这一句 📝"));
+        for input in ["一行\n另一行", "一行\r", "命令\t", "转义\x1b"] {
+            assert!(!terminal_text_safe(input));
+        }
+    }
+
     #[test]
     fn verification_handles_slow_editors_without_false_notices() {
         let early = Duration::from_millis(50);
