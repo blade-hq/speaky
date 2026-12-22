@@ -66,6 +66,11 @@ fn provider_class() -> &'static Class {
 fn snapshot(board: *mut Object) -> Option<StrongPtr> {
     unsafe {
         let items: *mut Object = msg_send![board, pasteboardItems];
+        // AppKit returns nil on read failure and an empty array on an empty
+        // board. Sending count to nil would lose the user's previous copy.
+        if items.is_null() {
+            return None;
+        }
         let count: usize = msg_send![items, count];
         let copies = StrongPtr::new(msg_send![class!(NSMutableArray), new]);
         for index in 0..count {
@@ -73,6 +78,9 @@ fn snapshot(board: *mut Object) -> Option<StrongPtr> {
             let copy = StrongPtr::new(msg_send![class!(NSPasteboardItem), new]);
             let types: *mut Object = msg_send![item, types];
             let type_count: usize = msg_send![types, count];
+            if type_count == 0 {
+                return None;
+            }
             for index in 0..type_count {
                 let kind: *mut Object = msg_send![types, objectAtIndex: index];
                 let data: *mut Object = msg_send![item, dataForType: kind];
@@ -309,6 +317,22 @@ mod tests {
             (!value.is_null()).then(|| CFString::wrap_under_get_rule(value).to_string())
         }
     }
+    #[test]
+    fn failed_item_lookup_is_not_an_empty_clipboard() {
+        extern "C" fn unreadable(_: &Object, _: Sel) -> *mut Object {
+            std::ptr::null_mut()
+        }
+        autoreleasepool(|| unsafe {
+            let mut cls = ClassDecl::new("SpeakyUnreadableBoardTest", class!(NSObject)).unwrap();
+            cls.add_method(
+                sel!(pasteboardItems),
+                unreadable as extern "C" fn(&Object, Sel) -> *mut Object,
+            );
+            let board = StrongPtr::new(msg_send![cls.register(), new]);
+            assert!(snapshot(*board).is_none());
+        });
+    }
+
     #[test]
     fn promise_restores_multiformat_and_empty_clipboards() {
         isolated(|board| unsafe {

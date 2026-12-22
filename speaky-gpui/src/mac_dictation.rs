@@ -214,7 +214,11 @@ impl Target {
         up.set_flags(flags);
         self.require_current()?;
         let Some(mut clipboard) = Pasteboard::put(text) else {
-            return Ok("无法安全保存剪贴板原内容，转写已保存在历史中。");
+            let notice = "未能安全使用剪贴板，未粘贴。请从历史复制转写。";
+            if let Err(error) = crate::clipboard_notice::notify(cx, notice) {
+                log::warn!("clipboard notice: {error}");
+            }
+            return Ok(notice);
         };
         let current = self.require_current();
         if !clipboard.is_current() {
