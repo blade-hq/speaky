@@ -43,10 +43,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # rust-cache restores Cargo fingerprints but not the prebuilt native
-      # .lib and DLL files. Rerun only the script which stages those files.
-      - name: Refresh Sherpa native libraries after restoring Rust dependencies
-        run: cargo clean --release --locked -p sherpa-onnx-sys
+      # The native crate trusts the existence of its lib directory. A cache
+      # hit can leave that directory in place without the import libraries.
+      - name: Restage native voice libraries on cached builds
+        shell: pwsh
+        run: |
+          $cache = Join-Path $PWD 'target/sherpa-onnx-prebuilt'
+          if (Test-Path -LiteralPath $cache) {
+              $files = Get-ChildItem -LiteralPath $cache -Recurse -File
+              Write-Host "Cached Sherpa files: $($files.Name -join ', ')"
+              Move-Item -LiteralPath $cache -Destination "$env:RUNNER_TEMP/previous-sherpa-cache"
+          }
+          cargo clean --release --locked -p sherpa-onnx-sys
       - name: Build the optional desktop client with the Windows SDK
         shell: pwsh
         run: |
