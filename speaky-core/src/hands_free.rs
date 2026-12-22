@@ -42,6 +42,8 @@ struct Detector {
 }
 impl Detector {
     fn load(ending: bool) -> Result<Self, String> {
+        #[cfg(windows)]
+        crate::voice_runtime::verify()?;
         let dir = Config::voice_model("wake");
         let upgraded = dir.join("zh-en-3M");
         let dir = if upgraded.join("tokens.txt").is_file() {

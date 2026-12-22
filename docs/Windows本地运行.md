@@ -20,7 +20,7 @@ cargo build --locked --manifest-path .\speaky-gpui\Cargo.toml
 
 ## 免手听写试用版
 
-适用于 Windows 10/11 x64。解压完整目录，保留与程序同级的 DLL 和 `voice-models` 文件夹。交叉编译试用包内嵌界面着色器源码，由本机 Direct3D 编译。个人配置、声纹和密钥不会随包分发。
+适用于 Windows 10/11 x64。解压完整目录，保留与程序同级的 DLL 和 `voice-models` 文件夹。交叉编译试用包内嵌界面着色器源码，由本机 Direct3D 编译。个人配置、声纹和密钥不会随包分发。如果提示语音运行库不匹配，请将整个压缩包解压到空文件夹，确认 `onnxruntime.dll` 和 `sherpa-onnx-c-api.dll` 均与 `speaky-gpui.exe` 同级，然后重启应用。无需替换 Windows 系统文件。
 
 1. 打开 `start-windows.cmd`。含 `packs/whisper-base-managed` 的离线包在无配置时默认使用本地 Whisper Base，保留已有配置。建议先选择中文并试转写。精简包需另选本地模型或识别服务。远程服务会收到听写音频。
 2. 如需只识别自己的声音，在「设置 → 本地声纹」点击「登记 32 秒」，在安静处单独讲话。换麦克风后点「测试 8 秒」，说「卡巴斯基，现在测试麦克风，卡巴斯基」，查看本地唤醒、声纹和结束词结果。需要时可「校准 32 秒」或「撤销校准」。现场录制的登记、测试、校准音频保存在本地历史，可手动删除。可直接选择「用录音登记」或「比对录音」，支持 [Symphonia](https://github.com/pdeljanov/Symphonia) 解码的 M4A、WAV、MP3、FLAC。文件只在本机读取前 3 分钟，不另存。每个用户配置目录保存一人的主声纹。
