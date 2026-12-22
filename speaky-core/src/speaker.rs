@@ -162,6 +162,17 @@ impl Verifier {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires the public CAM++ model"]
+    fn bundled_voice_model_extracts_a_normalized_embedding() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/settings-sample.wav");
+        let pcm = crate::audio::reference::read(&path).unwrap();
+        let embedding = embed(&model().unwrap(), &pcm).unwrap();
+        assert_eq!(embedding.len(), DIM);
+        assert!((dot(&embedding, &embedding) - 1.).abs() < 1e-4);
+    }
+
+    #[test]
     fn quiet_speech_can_qualify_but_stationary_sound_and_clicks_do_not() {
         let mut x = vec![51; 4 * RATE];
         assert_eq!(speech_frames(&x), 0);

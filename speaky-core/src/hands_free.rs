@@ -650,6 +650,20 @@ mod tests {
         ));
     }
     #[test]
+    #[ignore = "requires the public keyword model"]
+    fn bundled_voice_model_ignores_the_ordinary_settings_sample() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/settings-sample.wav");
+        let mut pcm = crate::audio::reference::read(&path).unwrap();
+        assert!(pcm.len() > RATE);
+        pcm.extend([0; RATE]);
+        for ending in [false, true] {
+            let mut detector = Detector::load(ending).unwrap();
+            assert!(!pcm.chunks(1040).any(|chunk| detector.feed(chunk).is_some()));
+        }
+    }
+
+    #[test]
     #[ignore = "requires local model and SPEAKY_SAMPLES PCM directory"]
     fn replay() {
         for seconds in [0, 3, 4, 17] {
