@@ -383,10 +383,10 @@ impl VolcBigModelEngine {
         self,
         partial_callback: super::PartialResultCallback,
     ) -> VolcRealtimeSession {
-        let (audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (audio_tx, audio_rx) = tokio::sync::mpsc::channel(128);
         let (result_tx, result_rx) = mpsc::channel();
 
-        RUNTIME.spawn(async move {
+        let task = RUNTIME.spawn(async move {
             let result = self
                 .realtime_loop(audio_rx, partial_callback)
                 .await
@@ -396,13 +396,14 @@ impl VolcBigModelEngine {
 
         VolcRealtimeSession {
             audio_tx,
+            task,
             result_rx: Mutex::new(result_rx),
         }
     }
 
     async fn realtime_loop(
         &self,
-        mut audio_rx: tokio::sync::mpsc::UnboundedReceiver<Option<Vec<u8>>>,
+        mut audio_rx: tokio::sync::mpsc::Receiver<Option<Vec<u8>>>,
         partial_callback: super::PartialResultCallback,
     ) -> Result<String, String> {
         let request_id = Uuid::new_v4().to_string();
@@ -483,7 +484,8 @@ impl VolcBigModelEngine {
                                 sequence += 1;
                             }
                         }
-                        Some(None) | None => {
+                        None => return Err("Realtime transcription cancelled".into()),
+                        Some(None) => {
                             ws.send(Message::Binary(
                                 self.build_audio_request(sequence, &buffer, true).into()
                             )).await.map_err(|error| format!("Failed to finish audio: {}", error))?;
@@ -509,7 +511,7 @@ impl VolcBigModelEngine {
                                 }
                             }
                             if response.is_last {
-                                info!("Realtime transcription complete: {}", result_text);
+                                info!("Realtime transcription complete");
                                 let _ = ws.close(None).await;
                                 return Ok(result_text.trim().to_string());
                             }
@@ -533,18 +535,27 @@ impl VolcBigModelEngine {
 }
 
 pub struct VolcRealtimeSession {
-    audio_tx: tokio::sync::mpsc::UnboundedSender<Option<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+    audio_tx: tokio::sync::mpsc::Sender<Option<Vec<u8>>>,
     result_rx: Mutex<Receiver<EngineResult>>,
 }
 
 #[derive(Clone)]
 pub struct VolcRealtimeAudioSender {
-    audio_tx: tokio::sync::mpsc::UnboundedSender<Option<Vec<u8>>>,
+    audio_tx: tokio::sync::mpsc::Sender<Option<Vec<u8>>>,
 }
 
 impl VolcRealtimeAudioSender {
-    pub fn send(&self, audio: &[u8]) {
-        let _ = self.audio_tx.send(Some(audio.to_vec()));
+    pub fn send(&self, audio: &[u8]) -> Result<(), String> {
+        self.audio_tx
+            .try_send(Some(audio.to_vec()))
+            .map_err(|_| "实时识别中断，录音已保留，请重新转写。".to_owned())
+    }
+}
+
+impl Drop for VolcRealtimeSession {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -556,9 +567,11 @@ impl VolcRealtimeSession {
     }
 
     pub fn finish(self) -> EngineResult {
-        let _ = self.audio_tx.send(None);
+        self.audio_tx
+            .try_send(None)
+            .map_err(|_| EngineError::NetworkError("实时连接已中断或队列已满".into()))?;
         self.result_rx
-            .into_inner()
+            .lock()
             .unwrap()
             .recv_timeout(Duration::from_secs(10))
             .unwrap_or_else(|error| {

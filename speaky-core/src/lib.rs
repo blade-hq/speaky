@@ -18,3 +18,6 @@ pub mod polish_preferences;
 pub mod session;
 pub mod terms;
 pub mod wave;
+
+#[cfg(target_os = "macos")]
+pub mod hands_free;

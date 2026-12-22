@@ -9,6 +9,8 @@ mod correction_ui;
 mod diagnostics;
 #[cfg(windows)]
 mod floating_control;
+#[cfg(target_os = "macos")]
+mod hands_free;
 mod header_wave;
 #[cfg(windows)]
 mod hotkey_capture;
@@ -113,6 +115,8 @@ enum RecordingDestination {
     External(Option<dictation_target::DictationTarget>),
     #[cfg(target_os = "macos")]
     MacExternal,
+    #[cfg(target_os = "macos")]
+    Voice(Box<speaky_core::hands_free::Turn>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,6 +134,8 @@ struct PendingSave {
 }
 
 struct Speaky {
+    #[cfg(target_os = "macos")]
+    voice: hands_free::Voice,
     recording: Option<Recording>,
     starting: bool,
     stop_after_start: Option<bool>,
@@ -188,6 +194,8 @@ impl Speaky {
         let organizer = config.unwrap_or_default().llm;
         let archive = drafts::list();
         Self {
+            #[cfg(target_os = "macos")]
+            voice: Default::default(),
             recording: None,
             starting: false,
             stop_after_start: None,
@@ -258,6 +266,10 @@ impl Speaky {
     }
 
     fn cancel_recording(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            self.voice.pause();
+        }
         self.finish_recording(true, cx);
     }
 
@@ -311,7 +323,10 @@ impl Speaky {
         #[cfg(target_os = "macos")]
         if !cancelled
             && self.mac_delivery.is_none()
-            && matches!(recording.destination, RecordingDestination::MacExternal)
+            && matches!(
+                recording.destination,
+                RecordingDestination::MacExternal | RecordingDestination::Voice(_)
+            )
         {
             self.mac_delivery = Some(mac_dictation::Target::capture());
         }
@@ -396,6 +411,8 @@ impl Speaky {
         {
             self.mac_delivery_generation = uuid::Uuid::new_v4();
         }
+        #[cfg(target_os = "macos")]
+        self.voice.pause();
         self.model_picker.close();
         // Capture the editor for live previews while the microphone opens.
         #[cfg(windows)]
@@ -666,6 +683,10 @@ impl Speaky {
                 cx.notify();
             }
         }
+        #[cfg(target_os = "macos")]
+        if matches!(&recording.destination,RecordingDestination::Voice(turn) if turn.live()) {
+            return;
+        }
         if !recording.preview_enabled
             || recording.preview_pending.is_some()
             || recording
@@ -838,6 +859,11 @@ impl Speaky {
             || self.unsaved.is_some()
             || self.recognition_model_busy()
         {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let RecordingDestination::Voice(turn) = destination {
+            self.complete_voice(*turn, draft, cx);
             return;
         }
         #[cfg(target_os = "macos")]
@@ -1309,6 +1335,8 @@ impl Speaky {
                             )),
                     ),
             );
+        #[cfg(target_os = "macos")]
+        let controls = controls.child(self.voice_controls(cx));
         #[cfg(target_os = "macos")]
         let controls = controls.when(!self.mac_dictation_access, |controls| {
             controls.child(
@@ -2245,6 +2273,8 @@ fn main() {
                             if entity
                                 .update(cx, |view, cx| {
                                     view.poll_preview(cx);
+                                    #[cfg(target_os = "macos")]
+                                    view.poll_voice(cx);
                                     if view.diagnostics.checking {
                                         cx.notify();
                                     }

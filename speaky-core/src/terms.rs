@@ -175,6 +175,12 @@ fn correct(text: &str, rules: &[Rule<'_>]) -> String {
     result
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn correct_dictation(text: &str) -> String {
+    let source = load().unwrap_or_default();
+    correct(text, &parse(&source).unwrap_or_default())
+}
+
 pub fn transcribe(
     engine: &dyn engines::Engine,
     audio: &[u8],

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 pub(crate) const MESSAGE: &str = "语音识别内容已保存到剪贴板，请手动粘贴";
 
-struct Notice;
+struct Notice(&'static str);
 impl gpui::Render for Notice {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -21,11 +21,14 @@ impl gpui::Render for Notice {
             .text_color(rgb(0xf0f6f7))
             .text_size(px(14.))
             .child(crate::icons::Icon::Copy.render(0x83e4d0))
-            .child(MESSAGE)
+            .child(self.0)
     }
 }
 
 pub(crate) fn show(cx: &mut App) -> Result<(), String> {
+    notify(cx, MESSAGE)
+}
+pub(crate) fn notify(cx: &mut App, message: &'static str) -> Result<(), String> {
     #[cfg(windows)]
     let display_id =
         crate::windows_floating::display_id(crate::windows_floating::active_monitor(), cx);
@@ -61,7 +64,7 @@ pub(crate) fn show(cx: &mut App) -> Result<(), String> {
                 {
                     shown = crate::overlay::show_panel(window, &bounds, false);
                 }
-                cx.new(|_| Notice)
+                cx.new(|_| Notice(message))
             },
         )
         .map_err(|e| e.to_string())?;

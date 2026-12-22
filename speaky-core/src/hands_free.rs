@@ -1,0 +1,491 @@
+//! Opt-in, local wake detection. Only promoted audio reaches an ASR engine.
+use crate::{
+    audio::AudioRecorder,
+    config::Config,
+    engines::{self, VolcBigModelEngine, VolcRealtimeSession},
+    history, pipeline, session, terms,
+};
+use sherpa_onnx::{KeywordSpotter, KeywordSpotterConfig, OnlineStream};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+const WAKE: &str = "卡巴斯基";
+const RATE: usize = 16000;
+
+struct Detector {
+    model: KeywordSpotter,
+    stream: OnlineStream,
+    tail: VecDeque<i16>,
+    quiet: usize,
+}
+impl Detector {
+    fn load() -> Result<Self, String> {
+        let dir = Config::config_dir().join("wake");
+        let file = |name: &str| {
+            let path = dir.join(name);
+            if !path.is_file() {
+                return Err("缺少唤醒模型，请运行 scripts/install-wake-model.sh".to_string());
+            }
+            Ok(Some(path.to_string_lossy().into_owned()))
+        };
+        let mut c = KeywordSpotterConfig {
+            keywords_score: 1.5,
+            keywords_threshold: 0.15,
+            keywords_buf: Some(include_str!("../assets/wake.txt").trim().to_owned()),
+            ..Default::default()
+        };
+        c.model_config.tokens = file("tokens.txt")?;
+        c.model_config.transducer.encoder = file("encoder.onnx")?;
+        c.model_config.transducer.decoder = file("decoder.onnx")?;
+        c.model_config.transducer.joiner = file("joiner.onnx")?;
+        c.model_config.num_threads = 1;
+        let model = KeywordSpotter::create(&c).ok_or("无法加载本地唤醒模型")?;
+        let stream = model.create_stream();
+        Ok(Self {
+            model,
+            stream,
+            tail: VecDeque::new(),
+            quiet: 0,
+        })
+    }
+    fn feed(&mut self, pcm: &[i16]) -> Option<(String, Vec<i16>)> {
+        // Discard long runs of digital silence. Reset the acoustic context
+        // before the next phrase rather than carrying it across idle periods.
+        if pcm.iter().all(|s| s.unsigned_abs() < 64) {
+            self.quiet += pcm.len();
+            if self.quiet >= RATE {
+                if !self.tail.is_empty() {
+                    self.stream = self.model.create_stream();
+                    self.tail.clear()
+                }
+                return None;
+            }
+        } else {
+            self.quiet = 0
+        }
+        self.tail.extend(pcm);
+        self.tail.drain(..self.tail.len().saturating_sub(5120));
+        let audio: Vec<_> = pcm.iter().map(|&s| s as f32 / 32768.).collect();
+        self.stream.accept_waveform(RATE as i32, &audio);
+        while self.model.is_ready(&self.stream) {
+            self.model.decode(&self.stream);
+            if let Some(hit) = self
+                .model
+                .get_result(&self.stream)
+                .filter(|r| !r.keyword.is_empty())
+            {
+                // Decoder timestamps restart after silence. Retain only the
+                // short detection lag, never a timestamp-relative idle clip.
+                let prefix = self.tail.drain(..).collect();
+                self.stream = self.model.create_stream();
+                self.quiet = 0;
+                return Some((hit.keyword, prefix));
+            }
+        }
+        None
+    }
+}
+
+pub struct Listener {
+    mic: AudioRecorder,
+    detector: Detector,
+    config: Config,
+    last_input: std::time::Instant,
+}
+impl Listener {
+    pub fn open() -> Result<Self, String> {
+        let config = Config::load().map_err(|e| e.to_string())?;
+        engines::recognition_engine(&config)?;
+        let detector = Detector::load()?;
+        let a = &config.core.asr;
+        let mut mic = AudioRecorder::new_with_name(
+            a.audio_device,
+            a.audio_device_name.as_deref(),
+            a.audio_gain,
+        )?;
+        mic.listen()?;
+        Ok(Self {
+            mic,
+            detector,
+            config,
+            last_input: std::time::Instant::now(),
+        })
+    }
+    pub fn stalled(&self) -> bool {
+        self.last_input.elapsed().as_secs() >= 3
+    }
+    pub fn poll(&mut self) -> Option<Vec<i16>> {
+        let pcm = self.mic.pending_audio();
+        if pcm.is_empty() {
+            return None;
+        }
+        self.last_input = std::time::Instant::now();
+        self.detector
+            .feed(&pcm)
+            .and_then(|(word, prefix)| (word == WAKE).then_some(prefix))
+    }
+    pub fn begin(self, path: PathBuf, prefix: &[i16]) -> (session::DurableRecorder, Turn) {
+        self.mic.promote(prefix);
+        (
+            session::from_listener(self.mic, path),
+            Turn::new(self.detector, self.config, prefix.len()),
+        )
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    Text(String),
+    Copy,
+    Paste,
+    Undo,
+    SelectAll,
+    Submit,
+    Confirm,
+    Cancel,
+}
+fn trim(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || "，,。.!！?？、：:".contains(c))
+}
+fn parse(source: &str, spoken_stop: bool) -> Result<Action, String> {
+    let mut body = trim(source);
+    for wake in [WAKE, "卡巴司机"] {
+        if let Some(rest) = body.strip_prefix(wake) {
+            body = trim(rest);
+            break;
+        }
+    }
+    let mut ended = false;
+    for wake in [WAKE, "卡巴司机"] {
+        if let Some(before) = body.strip_suffix(wake) {
+            let before = trim(before);
+            if before.ends_with("取消") {
+                return Ok(Action::Cancel);
+            }
+            if let Some(content) = before
+                .strip_suffix("完毕")
+                .or_else(|| before.strip_suffix("说完了"))
+            {
+                body = content
+                    .trim()
+                    .trim_end_matches(['，', ',', '、'])
+                    .trim_end();
+                ended = true;
+            }
+            break;
+        }
+    }
+    if spoken_stop && !ended || body.is_empty() {
+        return Err("未确认完整结束词，未写入。可在历史中查看录音。".into());
+    }
+    let command: String = body
+        .chars()
+        .filter(|c| !c.is_whitespace() && !"，,。！!、：:".contains(*c))
+        .collect();
+    Ok(match command.as_str() {
+        "控制复制" => Action::Copy,
+        "控制粘贴" => Action::Paste,
+        "控制撤销" => Action::Undo,
+        "控制全选" => Action::SelectAll,
+        "控制提交" | "控制回车" => Action::Submit,
+        "确认提交" => Action::Confirm,
+        "取消" => Action::Cancel,
+        _ => Action::Text(body.to_owned()),
+    })
+}
+#[derive(PartialEq, Debug)]
+pub enum Signal {
+    Continue,
+    Stop,
+    Cancel,
+}
+pub struct Turn {
+    detector: Detector,
+    config: Config,
+    live: Option<VolcRealtimeSession>,
+    preview: Arc<Mutex<String>>,
+    sent: usize,
+    cursor: usize,
+    spoken_stop: bool,
+    heard: bool,
+    elapsed: usize,
+    last_input: std::time::Instant,
+}
+impl Turn {
+    fn new(detector: Detector, config: Config, cursor: usize) -> Self {
+        let preview = Arc::new(Mutex::new(String::new()));
+        let live = (config.engine.current == "volc_bigmodel").then(|| {
+            let v = &config.engine.volc_bigmodel;
+            let key = if v.api_key.is_empty() {
+                std::env::var("SPEAKY_VOLC_API_KEY").unwrap_or_default()
+            } else {
+                v.api_key.clone()
+            };
+            let partial = preview.clone();
+            VolcBigModelEngine::new(&key, &v.app_key, &v.access_key, &v.resource_id)
+                .start_realtime(Box::new(move |s| *partial.lock().unwrap() = s.to_owned()))
+        });
+        Self {
+            detector,
+            config,
+            live,
+            preview,
+            sent: 0,
+            cursor,
+            spoken_stop: false,
+            heard: false,
+            elapsed: 0,
+            last_input: std::time::Instant::now(),
+        }
+    }
+    pub fn live(&self) -> bool {
+        self.live.is_some()
+    }
+    pub fn partial(&self) -> String {
+        self.preview.lock().unwrap().clone()
+    }
+    pub fn tick(&mut self, mic: &AudioRecorder) -> Result<Signal, String> {
+        let pcm = mic.since(self.cursor);
+        if !pcm.is_empty() {
+            self.last_input = std::time::Instant::now()
+        } else if self.last_input.elapsed().as_secs() >= 3 {
+            return Err("麦克风断开，已停止录音。".into());
+        }
+        self.cursor += pcm.len();
+        if let Some(live) = &self.live {
+            let bytes: Vec<_> = mic
+                .since(self.sent)
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect();
+            if !bytes.is_empty() {
+                live.audio_sender().send(&bytes)?;
+                self.sent += bytes.len() / 2;
+            }
+        }
+        let signal = self.detect(&pcm);
+        if signal != Signal::Continue {
+            return Ok(signal);
+        }
+        // A complete spoken suffix in a live hypothesis can recover a missed
+        // local keyword. No action runs until the FINAL text confirms it.
+        if self.live.is_some() {
+            let partial = self.partial();
+            if let Ok(action) = parse(&partial, true) {
+                if action == Action::Cancel {
+                    return Ok(Signal::Cancel);
+                }
+                self.spoken_stop = true;
+                return Ok(Signal::Stop);
+            }
+        }
+        Ok(Signal::Continue)
+    }
+    fn detect(&mut self, pcm: &[i16]) -> Signal {
+        if pcm.is_empty() {
+            return Signal::Continue;
+        }
+        self.elapsed += pcm.len();
+        self.heard |= pcm
+            .chunks(320)
+            .any(|c| c.iter().map(|x| x.unsigned_abs() as usize).sum::<usize>() > 320 * c.len());
+        if let Some((word, _)) = self.detector.feed(pcm) {
+            match word.as_str() {
+                "取消卡巴斯基" => return Signal::Cancel,
+                "说完了卡巴斯基" | "完毕卡巴斯基" => {
+                    self.spoken_stop = true;
+                    return Signal::Stop;
+                }
+                _ => {}
+            }
+        }
+        if !self.heard && self.elapsed >= 5 * RATE {
+            Signal::Cancel
+        } else {
+            Signal::Continue
+        }
+    }
+    pub fn finish(self, path: &Path) -> Result<(Action, String), String> {
+        let wav = std::fs::read(path).map_err(|e| e.to_string())?;
+        let (source, name) = if let Some(live) = self.live {
+            let rest = wav.get(44 + 2 * self.sent..).ok_or("录音长度异常")?;
+            if !rest.is_empty() {
+                live.audio_sender().send(rest)?;
+            }
+            (
+                live.finish().map_err(|e| e.to_string())?,
+                "Volcengine BigModel".to_owned(),
+            )
+        } else {
+            let engine = engines::recognition_engine(&self.config)?;
+            (
+                engine
+                    .transcribe(&wav, &self.config.core.asr.language)
+                    .map_err(|e| e.to_string())?,
+                engine.name().to_owned(),
+            )
+        };
+        history::record(path, &source, &name).map_err(|e| e.to_string())?;
+        let action = parse(&source, self.spoken_stop)?;
+        if let Action::Text(body) = action {
+            let result =
+                pipeline::rewrite_saved(&self.config, path, terms::correct_dictation(&body));
+            return Ok((Action::Text(result.text), result.notice));
+        }
+        Ok((action, String::new()))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn punctuation_and_controls() {
+        assert_eq!(
+            parse(
+                "卡巴斯基，帮我检查一下最近三天的提交，先不要修改代码完毕，卡巴斯基。",
+                true
+            ),
+            Ok(Action::Text(
+                "帮我检查一下最近三天的提交，先不要修改代码".into()
+            ))
+        );
+        assert_eq!(
+            parse("卡巴司机，控制，提交。说完了，卡巴斯基。", true),
+            Ok(Action::Submit)
+        );
+        assert_eq!(
+            parse("卡巴斯基，先别发送，取消卡巴斯基。", true),
+            Ok(Action::Cancel)
+        );
+        assert_eq!(
+            parse("卡巴斯基，输入控制提交，完毕卡巴斯基", true),
+            Ok(Action::Text("输入控制提交".into()))
+        );
+        assert!(parse("卡巴斯基，控制提交", true).is_err());
+        assert!(parse("卡巴斯基，完毕卡巴斯基", true).is_err());
+    }
+    #[test]
+    fn commands_are_exact_and_incomplete_text_cannot_submit() {
+        for (word, action) in [
+            ("复制", Action::Copy),
+            ("粘贴", Action::Paste),
+            ("全选", Action::SelectAll),
+            ("撤销", Action::Undo),
+            ("回车", Action::Submit),
+        ] {
+            assert_eq!(
+                parse(&format!("控制，{word}，完毕卡巴斯基"), true),
+                Ok(action)
+            );
+        }
+        assert_eq!(parse("确认提交，说完了卡巴斯基", true), Ok(Action::Confirm));
+        for raw in ["控制提交，完毕", "控制提交，完毕卡巴斯基，等等", "卡巴斯基"]
+        {
+            assert!(parse(raw, true).is_err())
+        }
+        assert!(matches!(
+            parse("不要控制提交，完毕卡巴斯基", true),
+            Ok(Action::Text(_))
+        ));
+    }
+    #[test]
+    #[ignore = "requires local model and SPEAKY_SAMPLES PCM directory"]
+    fn replay() {
+        for seconds in [0, 3, 4, 17] {
+            let mut d = Detector::load().unwrap();
+            for (i, expected) in [
+                (8, Signal::Stop),
+                (9, Signal::Stop),
+                (10, Signal::Cancel),
+                (0, Signal::Cancel),
+            ] {
+                let data = std::fs::read(format!(
+                    "{}/0-170-{i}.pcm",
+                    std::env::var("SPEAKY_SAMPLES").unwrap()
+                ))
+                .unwrap();
+                let mut audio = vec![0; RATE * seconds];
+                audio.extend(
+                    data.chunks_exact(2)
+                        .map(|c| i16::from_le_bytes([c[0], c[1]])),
+                );
+                audio.extend(vec![0; RATE * 7]);
+                let mut chunks = audio.chunks(1040);
+                let (word, prefix) = chunks.by_ref().find_map(|c| d.feed(c)).expect("wake");
+                println!("{i}: {word}, {} samples", prefix.len());
+                assert_eq!(word, WAKE);
+                assert!(!prefix.is_empty() && prefix.len() < RATE * 2);
+                let mut config = Config::default();
+                config.engine.current = "local".into();
+                let mut turn = Turn::new(d, config, prefix.len());
+                assert_eq!(
+                    chunks
+                        .map(|c| turn.detect(c))
+                        .find(|s| *s != Signal::Continue),
+                    Some(expected)
+                );
+                d = Detector::load().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires synthetic PCM fixtures, isolated config and configured Volcengine access"]
+    fn cloud_replay() {
+        let config = Config::load().unwrap();
+        assert_eq!(config.engine.current, "volc_bigmodel");
+        for (i, expected) in [
+            (8, "帮我检查一下最近三天的提交，先不要修改代码"),
+            (9, "打开浏览器"),
+            (10, ""),
+            (11, "控制提交"),
+            (12, "确认提交"),
+        ] {
+            let mut d = Detector::load().unwrap();
+            let data = std::fs::read(format!(
+                "{}/0-170-{i}.pcm",
+                std::env::var("SPEAKY_SAMPLES").unwrap()
+            ))
+            .unwrap();
+            let mut audio = vec![0; RATE * 4];
+            audio.extend(
+                data.chunks_exact(2)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]])),
+            );
+            audio.extend(vec![0; RATE * 2]);
+            let mut chunks = audio.chunks(1040);
+            let (word, prefix) = chunks.by_ref().find_map(|c| d.feed(c)).unwrap();
+            assert_eq!(word, WAKE);
+            let mic = AudioRecorder::new(None, 1.).unwrap();
+            mic.promote(&prefix);
+            let mut turn = Turn::new(d, config.clone(), prefix.len());
+            let mut signal = Signal::Continue;
+            for chunk in chunks {
+                mic.simulate_input(chunk);
+                signal = turn.tick(&mic).unwrap();
+                if signal != Signal::Continue {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(65));
+            }
+            let path = crate::drafts::new_path();
+            crate::drafts::save(&path, &mic.wav_snapshot()).unwrap();
+            if i == 10 {
+                assert_eq!(signal, Signal::Cancel);
+                continue;
+            }
+            assert_eq!(signal, Signal::Stop);
+            let (action, _) = turn.finish(&path).unwrap();
+            assert_eq!(
+                action,
+                match i {
+                    11 => Action::Submit,
+                    12 => Action::Confirm,
+                    _ => Action::Text(expected.into()),
+                }
+            );
+        }
+    }
+}

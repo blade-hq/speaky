@@ -20,6 +20,7 @@ use std::{
 };
 
 const FOCUS_CHANGED: &str = "输入焦点已改变。";
+pub(super) const SECURE: &str = "密码输入框已阻止语音操作。";
 const NO_EDITOR: &str = "转写完成时没有找到可编辑的输入框。";
 const ACCESSIBILITY: &str = "请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Speaky 写入输入框。";
 const AX_VALUE_CF_RANGE: u32 = 4;
@@ -30,6 +31,7 @@ const PASTE_FAILED: &str = "无法向原输入框粘贴转写。";
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     static kAXTrustedCheckOptionPrompt: CFStringRef;
+    fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
     fn AXIsProcessTrusted() -> Boolean;
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> Boolean;
     fn AXValueGetTypeID() -> CFTypeID;
@@ -127,7 +129,7 @@ impl Target {
             .and_then(|field| attribute(field, "AXSubrole"))
             .and_then(|value| value.downcast::<CFString>());
         if subrole.is_some_and(|role| role.to_string() == "AXSecureTextField") {
-            return Err(NO_EDITOR.into());
+            return Err(SECURE.into());
         }
         if role.as_ref().is_some_and(|role| {
             matches!(
@@ -419,5 +421,57 @@ impl Drop for Pasteboard {
                 let _: BOOL = msg_send![*self.board, writeObjects: *self.saved];
             }
         }
+    }
+}
+
+impl Target {
+    pub(super) fn snapshot(&self) -> Result<String, String> {
+        self.require_current()?;
+        if self.window_scope {
+            return Err("无法核对输入内容，请手动提交。".into());
+        }
+        attribute(&self.field, "AXValue")
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("无法核对输入内容，请手动提交。".into())
+    }
+    pub(super) fn press(&self, shortcut: Option<char>) -> Result<(), String> {
+        self.require_current()?;
+        let (key, flags) = if let Some(c) = shortcut {
+            let (key, _, shift) = speaky_core::hotkey::character_key(c, true)?;
+            let mut flags = CGEventFlags::CGEventFlagCommand;
+            if shift {
+                flags |= CGEventFlags::CGEventFlagShift;
+            }
+            (key, flags)
+        } else {
+            (36, CGEventFlags::empty())
+        };
+        let src = CGEventSource::new(CGEventSourceStateID::Private).map_err(|_| PASTE_FAILED)?;
+        let down = CGEvent::new_keyboard_event(src.clone(), key, true).map_err(|_| PASTE_FAILED)?;
+        let up = CGEvent::new_keyboard_event(src, key, false).map_err(|_| PASTE_FAILED)?;
+        down.set_flags(flags);
+        up.set_flags(flags);
+        self.require_current()?;
+        down.post_to_pid(self.pid);
+        up.post_to_pid(self.pid);
+        Ok(())
+    }
+}
+
+pub(super) fn locked() -> bool {
+    unsafe {
+        let raw = CGSessionCopyCurrentDictionary();
+        if raw.is_null() {
+            return true;
+        }
+        let dict = CFDictionary::<CFString, CFType>::wrap_under_create_rule(raw);
+        let key = CFString::new("CGSSessionScreenIsLocked");
+        let locked = dict
+            .find(&key)
+            .and_then(|v| v.downcast::<CFBoolean>())
+            .is_some_and(|b| b == CFBoolean::true_value());
+        locked
     }
 }

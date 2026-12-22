@@ -1,0 +1,311 @@
+use super::*;
+use mac_dictation::Target;
+use speaky_core::hands_free::{Action, Listener, Signal, Turn};
+
+#[derive(Default)]
+pub(super) struct Voice {
+    enabled: bool,
+    listener: Option<Listener>,
+    opening: bool,
+    generation: u64,
+    pending: Option<(Target, String, Instant)>,
+    finishing: bool,
+    last_check: Option<Instant>,
+    config_time: Option<std::time::SystemTime>,
+}
+impl Voice {
+    pub(super) fn pause(&mut self) {
+        self.generation += 1;
+        self.listener = None;
+        self.pending = None;
+    }
+}
+
+impl Speaky {
+    pub(super) fn voice_controls(&self, cx: &mut Context<Self>) -> Div {
+        let on = self.voice.enabled;
+        let state = if !on {
+            "说「卡巴斯基」开始，待机仅在本机检测"
+        } else if self.voice.pending.is_some() {
+            "等待「确认提交」 · 20 秒内有效"
+        } else if self.recording.is_some() {
+            "说「完毕卡巴斯基」或「取消卡巴斯基」"
+        } else if self.voice.listener.is_some() {
+            "正在听唤醒词 · 卡巴斯基"
+        } else if self.voice.opening {
+            "正在准备麦克风…"
+        } else {
+            "暂时停止监听"
+        };
+        home_command("免手听写", state, if on { ACCENT } else { MUTED })
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(
+                button(if on { "关闭监听" } else { "开启监听" }, on)
+                    .id("toggle-voice")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.voice.enabled = !view.voice.enabled;
+                        view.voice.pause();
+                        if !view.voice.enabled
+                            && matches!(
+                                view.recording.as_ref().map(|r| &r.destination),
+                                Some(RecordingDestination::Voice(_))
+                            )
+                        {
+                            view.cancel_recording(cx);
+                        }
+                        view.status.clear();
+                        cx.notify();
+                    })),
+            )
+    }
+
+    pub(super) fn poll_voice(&mut self, cx: &mut Context<Self>) {
+        if !self.voice.enabled {
+            return;
+        }
+        if self
+            .voice
+            .last_check
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+        {
+            self.voice.last_check = Some(Instant::now());
+            if mac_dictation::locked() {
+                self.voice.pause();
+                self.voice.enabled = false;
+                if matches!(
+                    self.recording.as_ref().map(|r| &r.destination),
+                    Some(RecordingDestination::Voice(_))
+                ) {
+                    self.cancel_recording(cx);
+                }
+                self.status = "已锁屏，免手监听已关闭。".into();
+                cx.notify();
+                return;
+            }
+            let modified = config::Config::config_path()
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok();
+            if modified != self.voice.config_time {
+                self.voice.config_time = modified;
+                self.voice.listener = None;
+            }
+        }
+        if self
+            .voice
+            .pending
+            .as_ref()
+            .is_some_and(|(target, text, time)| {
+                hotkey::escape_pressed() || !still_valid(text, target.snapshot(), time.elapsed())
+            })
+        {
+            self.voice.pending = None;
+            cx.notify();
+        }
+        if self.voice.finishing && hotkey::escape_pressed() {
+            self.voice.pause();
+        }
+        if let Some(recording) = &mut self.recording {
+            let RecordingDestination::Voice(turn) = &mut recording.destination else {
+                return;
+            };
+            match turn.tick(&recording.recorder) {
+                Ok(Signal::Cancel) => {
+                    self.voice.pending = None;
+                    self.cancel_recording(cx)
+                }
+                Ok(Signal::Stop) => self.stop_recording(cx),
+                Ok(Signal::Continue) => {
+                    if turn.live() {
+                        let text = turn.partial();
+                        if text != recording.preview.text {
+                            recording.preview.text = text;
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.cancel_recording(cx);
+                    self.status = e;
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if self.transcribing
+            || self.unsaved.is_some()
+            || self.recognition_model_busy()
+            || self.playback.is_some()
+            || self.diagnostics.checking
+        {
+            self.voice.listener = None;
+            return;
+        }
+        if let Some(listener) = &mut self.voice.listener {
+            if listener.stalled() {
+                self.voice.pause();
+                self.voice.enabled = false;
+                self.status = "麦克风未响应，请检查设备并重新开启监听。".into();
+                cx.notify();
+                return;
+            }
+            if let Some(prefix) = listener.poll() {
+                if matches!(Target::capture(),Err(e) if e==mac_dictation::SECURE) {
+                    self.voice.pending = None;
+                    self.status = mac_dictation::SECURE.into();
+                    cx.notify();
+                    return;
+                }
+                let draft = drafts::new_path();
+                let (recorder, turn) = self
+                    .voice
+                    .listener
+                    .take()
+                    .unwrap()
+                    .begin(draft.clone(), &prefix);
+                self.mac_delivery = None;
+                self.mac_delivery_generation = uuid::Uuid::new_v4();
+                self.recording = Some(Recording {
+                    recorder,
+                    draft,
+                    destination: RecordingDestination::Voice(Box::new(turn)),
+                    preview_enabled: true,
+                    preview_pending: None,
+                    preview: LivePreview::default(),
+                    generation: uuid::Uuid::new_v4(),
+                    escape_down: hotkey::escape_pressed(),
+                });
+                self.status.clear();
+                self.show_recording_overlay(cx);
+                cx.notify();
+            }
+        } else if !self.voice.opening {
+            self.voice.opening = true;
+            let generation = self.voice.generation;
+            let task = cx.background_spawn(async { Listener::open() });
+            cx.spawn(async move |entity, cx| {
+                let result = task.await;
+                let _ = entity.update(cx, |v, cx| {
+                    v.voice.opening = false;
+                    if v.voice.generation != generation {
+                        return;
+                    }
+                    match result {
+                        Ok(listener) => v.voice.listener = Some(listener),
+                        Err(e) => {
+                            v.voice.enabled = false;
+                            v.status = e;
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(super) fn complete_voice(&mut self, turn: Turn, draft: PathBuf, cx: &mut Context<Self>) {
+        let target = self.mac_delivery.take();
+        let generation = self.voice.generation;
+        self.transcribing = true;
+        self.voice.finishing = true;
+        let task = cx.background_spawn(async move {
+            let result = turn.finish(&draft);
+            (draft, result)
+        });
+        cx.spawn(async move |entity, cx| {
+            let (draft, result) = task.await;
+            let _ = entity.update(cx, |v, cx| {
+                v.transcribing = false;
+                v.voice.finishing = false;
+                v.finalizing_preview.clear();
+                v.saved_recording = None;
+                let prior = v.voice.pending.take();
+                v.status = if generation != v.voice.generation
+                    || !v.voice.enabled
+                    || hotkey::escape_pressed()
+                    || mac_dictation::locked()
+                {
+                    "已取消写入，录音已保存。".into()
+                } else {
+                    result
+                        .and_then(|(action, notice)| {
+                            let target = target.unwrap_or(Ok(None));
+                            if matches!(Target::capture(),Err(e) if e==mac_dictation::SECURE) {
+                                return Err(mac_dictation::SECURE.into());
+                            }
+                            if action == Action::Cancel {
+                                return Ok("已取消。".into());
+                            }
+                            if let Action::Text(text) = action {
+                                v.result = Some((history::Target::Draft(draft), text.clone()));
+                                if matches!(&target,Err(e) if e==mac_dictation::SECURE) {
+                                    return Err(mac_dictation::SECURE.into());
+                                }
+                                match target
+                                    .and_then(|t| t.ok_or("没有可写输入框".into()))
+                                    .and_then(|t| t.insert(&text, v.mac_delivery_generation, cx))
+                                {
+                                    Ok(msg) => return Ok(format!("{notice}{msg}")),
+                                    Err(_) => {
+                                        v.clipboard_fallback(&text, cx);
+                                        return Ok(v.status.clone());
+                                    }
+                                }
+                            }
+                            let target = target?.ok_or("请选择可写输入框。")?;
+                            let key = match action {
+                                Action::Copy => Some('c'),
+                                Action::Paste => Some('v'),
+                                Action::Undo => Some('z'),
+                                Action::SelectAll => Some('a'),
+                                Action::Submit => {
+                                    let value = target.snapshot()?;
+                                    let prompt = "请在 20 秒内唤醒并说「确认提交」，再说结束词";
+                                    clipboard_notice::notify(cx, prompt)?;
+                                    v.voice.pending = Some((target, value, Instant::now()));
+                                    return Ok(prompt.into());
+                                }
+                                Action::Confirm => {
+                                    let (original, value, time) =
+                                        prior.ok_or("没有待确认的提交。")?;
+                                    if !still_valid(&value, original.snapshot(), time.elapsed()) {
+                                        return Err("提交已过期。".into());
+                                    }
+                                    None
+                                }
+                                _ => unreachable!(),
+                            };
+                            target.press(key)?;
+                            Ok("已执行语音操作。".into())
+                        })
+                        .unwrap_or_else(|e| e)
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+fn still_valid(expected: &str, current: Result<String, String>, elapsed: Duration) -> bool {
+    elapsed <= Duration::from_secs(20) && current.as_deref() == Ok(expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn confirmation_is_bound_to_field_value_and_time() {
+        let now = Duration::from_secs(1);
+        assert!(still_valid("draft", Ok("draft".into()), now));
+        assert!(!still_valid("draft", Err("焦点已改变".into()), now));
+        assert!(!still_valid("draft", Ok("changed".into()), now));
+        assert!(!still_valid(
+            "draft",
+            Ok("draft".into()),
+            Duration::from_secs(21)
+        ));
+    }
+}

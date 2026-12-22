@@ -133,6 +133,7 @@ impl AreaResampler {
 pub struct AudioRecorder {
     device: Option<Device>,
     stream: Mutex<StreamHandle>,
+    standby: Arc<AtomicBool>,
     frames: Arc<Mutex<Vec<i16>>>,
     is_recording: Arc<AtomicBool>,
     gain: f64,
@@ -206,6 +207,7 @@ impl AudioRecorder {
         Ok(Self {
             device,
             stream: Mutex::new(StreamHandle(None)),
+            standby: Arc::new(AtomicBool::new(false)),
             // Pre-allocate with capacity to reduce reallocations during recording
             frames: Arc::new(Mutex::new(Vec::with_capacity(SAMPLE_RATE as usize * 60))), // 1 minute max
             is_recording: Arc::new(AtomicBool::new(false)),
@@ -366,6 +368,7 @@ impl AudioRecorder {
                     input_rate,
                     input_channels,
                     gain,
+                    Arc::clone(&self.standby),
                     Arc::clone(&frames),
                     Arc::clone(&is_recording),
                     Arc::clone(&audio_level_callback),
@@ -378,6 +381,7 @@ impl AudioRecorder {
                     input_rate,
                     input_channels,
                     gain,
+                    Arc::clone(&self.standby),
                     Arc::clone(&frames),
                     Arc::clone(&is_recording),
                     Arc::clone(&audio_level_callback),
@@ -390,6 +394,7 @@ impl AudioRecorder {
                     input_rate,
                     input_channels,
                     gain,
+                    Arc::clone(&self.standby),
                     Arc::clone(&frames),
                     Arc::clone(&is_recording),
                     Arc::clone(&audio_level_callback),
@@ -480,6 +485,38 @@ impl AudioRecorder {
             return Vec::new();
         }
         self.create_wav(&frames)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn listen(&mut self) -> Result<(), String> {
+        self.standby.store(true, Ordering::Relaxed);
+        self.start()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pending_audio(&self) -> Vec<i16> {
+        self.frames.lock().drain(..).collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn promote(&self, prefix: &[i16]) {
+        let mut buffer = self.frames.lock();
+        buffer.splice(..0, prefix.iter().copied());
+        self.standby.store(false, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn since(&self, cursor: usize) -> Vec<i16> {
+        self.frames
+            .lock()
+            .get(cursor..)
+            .unwrap_or_default()
+            .to_vec()
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn simulate_input(&self, samples: &[i16]) {
+        self.frames.lock().extend_from_slice(samples);
     }
 
     pub fn sample_count(&self) -> usize {
@@ -601,6 +638,7 @@ fn build_stream<T>(
     input_rate: u32,
     input_channels: usize,
     gain: f64,
+    standby: Arc<AtomicBool>,
     frames: Arc<Mutex<Vec<i16>>>,
     is_recording: Arc<AtomicBool>,
     audio_level_callback: Arc<Mutex<Option<Box<dyn Fn(f32) + Send + Sync>>>>,
@@ -652,7 +690,12 @@ where
                     }
                     callback(&pcm);
                 }
-                frames.lock().extend_from_slice(&processed);
+                let mut buffer = frames.lock();
+                buffer.extend_from_slice(&processed);
+                if standby.load(Ordering::Relaxed) && buffer.len() > 32000 {
+                    let excess = buffer.len() - 32000;
+                    buffer.drain(..excess);
+                }
             },
             move |error| {
                 error!("Audio stream error: {:?}", error);

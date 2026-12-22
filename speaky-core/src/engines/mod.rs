@@ -10,7 +10,7 @@ pub use openai::OpenAIEngine;
 pub(crate) use openai::RUNTIME;
 pub use remote::Protocol;
 use remote::RemoteEngine;
-pub use volcengine::VolcBigModelEngine;
+pub use volcengine::{VolcBigModelEngine, VolcRealtimeSession};
 
 use crate::config::Config;
 use log::{info, warn};
