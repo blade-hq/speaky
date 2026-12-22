@@ -51,19 +51,33 @@ jobs:
           if (!$fxc) { throw 'Windows SDK fxc.exe is required.' }
           $env:GPUI_FXC_PATH = $fxc.FullName
           cargo build --release --locked -p speaky-gpui --features windows-hands-free
-      - name: Test offline wake detection, recognition of a speaker and packaging
+      - name: Compile Windows core tests
         shell: pwsh
         run: |
-          $env:SPEAKY_CONFIG_DIR = Join-Path $env:RUNNER_TEMP 'speaky-test-user'
-          $env:PATH = "$PWD\target\release;$env:PATH"
-          # Rust runs these test executables inside deps. Exercise the portable
-          # model lookup, with no enrollment or credentials in the user profile.
+          "$PWD\target\release" >> $env:GITHUB_PATH
+          "SPEAKY_CONFIG_DIR=$env:RUNNER_TEMP\speaky-test-user" >> $env:GITHUB_ENV
+          cargo test --release --locked -p speaky-core --features windows-hands-free,local-packs --lib --no-run
+      - name: Run Windows core tests
+        timeout-minutes: 6
+        shell: pwsh
+        run: cargo test --release --locked -p speaky-core --features windows-hands-free,local-packs --lib -- --test-threads=1
+      - name: Install public keyword and speaker models
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          # Cargo runs the tests from deps. Place the portable models beside
+          # the test binary, separate from the empty user profile.
           $models = Join-Path $PWD 'target/release/deps/voice-models'
           ./scripts/install-voice.ps1 -Destination $models
-          cargo test --release --locked -p speaky-core --features windows-hands-free,local-packs --lib
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --release --locked -p speaky-core --features windows-hands-free,local-packs --lib bundled_voice_model -- --ignored
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Run offline keyword and speaker inference
+        timeout-minutes: 3
+        shell: pwsh
+        run: cargo test --release --locked -p speaky-core --features windows-hands-free,local-packs --lib bundled_voice_model -- --ignored
+      - name: Check portable packaging and enrollment exclusion
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $models = Join-Path $PWD 'target/release/deps/voice-models'
           Set-Content -LiteralPath "$models/speaker/campplus-v1.json" -Value 'test-private-file'
           $zip = Join-Path $env:RUNNER_TEMP 'windows-smoke.zip'
           ./scripts/package-windows.ps1 -Executable target/release/speaky-gpui.exe -VoiceModels $models -Output $zip
