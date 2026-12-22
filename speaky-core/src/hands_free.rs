@@ -19,6 +19,7 @@ struct Detector {
     stream: OnlineStream,
     tail: VecDeque<i16>,
     peak: f32,
+    verifier: Option<crate::speaker::Verifier>,
 }
 impl Detector {
     fn load(ending: bool) -> Result<Self, String> {
@@ -57,9 +58,17 @@ impl Detector {
             stream,
             tail: VecDeque::new(),
             peak: 0.,
+            verifier: None,
         })
     }
+    fn verified(&mut self) -> bool {
+        self.verifier.as_mut().is_none_or(|v| v.matches())
+    }
     fn feed(&mut self, pcm: &[i16]) -> Option<(String, Vec<i16>)> {
+        if let Some(v) = &mut self.verifier {
+            v.push(pcm);
+        }
+
         // Preserve soft onsets and the decoder's silence context. Only scale
         // KWS audio; the history, pre-roll and ASR stream keep the original PCM.
         let level = pcm
@@ -86,6 +95,9 @@ impl Detector {
                 let prefix = self.tail.drain(..).collect();
                 self.stream = self.model.create_stream();
                 self.peak = 0.;
+                if hit.keyword == WAKE && !self.verified() {
+                    return None;
+                }
                 return Some((hit.keyword, prefix));
             }
         }
@@ -101,10 +113,13 @@ pub struct Listener {
     last_input: std::time::Instant,
 }
 impl Listener {
-    pub fn open() -> Result<Self, String> {
+    pub fn open(verify_speaker: bool) -> Result<Self, String> {
         let config = Config::load().map_err(|e| e.to_string())?;
         engines::recognition_engine(&config)?;
-        let detector = Detector::load(false)?;
+        let mut detector = Detector::load(false)?;
+        if verify_speaker {
+            detector.verifier = Some(crate::speaker::Verifier::load()?);
+        }
         let ending = Detector::load(true)?;
         let a = &config.core.asr;
         let mut mic = AudioRecorder::new_with_name(
@@ -134,7 +149,11 @@ impl Listener {
             .feed(&pcm)
             .and_then(|(word, prefix)| (word == WAKE).then_some(prefix))
     }
-    pub fn begin(self, path: PathBuf, prefix: &[i16]) -> (session::DurableRecorder, Turn) {
+    pub fn begin(mut self, path: PathBuf, prefix: &[i16]) -> (session::DurableRecorder, Turn) {
+        if let Some(mut v) = self.detector.verifier.take() {
+            v.clear();
+            self.ending.verifier = Some(v);
+        }
         self.mic.promote(prefix);
         (
             session::from_listener(self.mic, path),
@@ -287,11 +306,19 @@ impl Turn {
                 if action == Action::Cancel {
                     return Ok(Signal::Cancel);
                 }
-                self.spoken_stop = true;
-                return Ok(Signal::Stop);
+                return Ok(self.request_stop());
             }
         }
         Ok(Signal::Continue)
+    }
+    // A mismatched end phrase must never commit text or leave the mic
+    // streaming indefinitely. Cancel is always available to any speaker.
+    fn request_stop(&mut self) -> Signal {
+        if !self.detector.verified() {
+            return Signal::Cancel;
+        }
+        self.spoken_stop = true;
+        Signal::Stop
     }
     fn detect(&mut self, pcm: &[i16]) -> Signal {
         if pcm.is_empty() {
@@ -316,8 +343,7 @@ impl Turn {
             match word.as_str() {
                 "取消卡巴斯基" => return Signal::Cancel,
                 "说完了卡巴斯基" | "完毕卡巴斯基" => {
-                    self.spoken_stop = true;
-                    return Signal::Stop;
+                    return self.request_stop();
                 }
                 _ => {}
             }
@@ -462,6 +488,10 @@ mod tests {
         let data = std::fs::read(std::env::var("SPEAKY_WAKE_SAMPLE").unwrap()).unwrap();
         let mut detector = Detector::load(false).unwrap();
         let mut end = Detector::load(true).unwrap();
+        if crate::speaker::enrolled() {
+            detector.verifier = Some(crate::speaker::Verifier::load().unwrap());
+            end.verifier = Some(crate::speaker::Verifier::load().unwrap());
+        }
         let mut hits = 0;
         let mut stops = 0;
         for scale in [1.0, 0.5, 0.25] {
@@ -474,6 +504,9 @@ mod tests {
                 for d in [&mut detector, &mut end] {
                     d.stream = d.model.create_stream();
                     d.tail.clear();
+                    if let Some(v) = &mut d.verifier {
+                        v.clear();
+                    }
                     d.peak = 0.;
                 }
                 let mut frames = audio.chunks(1040).enumerate();
@@ -482,7 +515,11 @@ mod tests {
                 let start = frames
                     .by_ref()
                     .find_map(|(n, c)| detector.feed(c).map(|_| time(n)));
-                let stop = frames.find_map(|(n, c)| end.feed(c).map(|(word, _)| (word, time(n))));
+                let stop = frames.find_map(|(n, c)| {
+                    end.feed(c)
+                        .filter(|_| end.verified())
+                        .map(|(word, _)| (word, time(n)))
+                });
                 println!("gain {scale} phase {offset}: {start:?} {stop:?}");
                 if start.is_some_and(|t| (t - expected).abs() < 0.55) {
                     hits += 1;
@@ -495,6 +532,31 @@ mod tests {
         }
         println!("wake {hits}/24 stop {stops}/24");
         assert!(hits >= 22 && stops >= 20)
+    }
+
+    #[test]
+    #[ignore = "requires a local speaker profile and synthetic wake samples"]
+    fn impostor_replay() {
+        let mut d = Detector::load(false).unwrap();
+        d.verifier = Some(crate::speaker::Verifier::load().unwrap());
+        let mut candidates = 0;
+        for entry in std::fs::read_dir(std::env::var("SPEAKY_SAMPLES").unwrap()).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.to_string_lossy().ends_with("-0.pcm") {
+                continue;
+            }
+            let mut audio: Vec<_> = std::fs::read(path)
+                .unwrap()
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            audio.extend(vec![0; RATE]);
+            d.stream = d.model.create_stream();
+            d.verifier.as_mut().unwrap().clear();
+            assert!(!audio.chunks(1040).any(|c| d.feed(c).is_some()));
+            candidates += 1;
+        }
+        assert!(candidates >= 8);
     }
 
     #[test]

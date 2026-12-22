@@ -5,6 +5,7 @@ use speaky_core::hands_free::{Action, Listener, Signal, Turn};
 #[derive(Default)]
 pub(super) struct Voice {
     enabled: bool,
+    speaker_bypass: bool,
     listener: Option<Listener>,
     opening: bool,
     generation: u64,
@@ -40,6 +41,34 @@ impl Speaky {
         home_command("免手听写", state, if on { ACCENT } else { MUTED })
             .border_t_1()
             .border_color(rgb(BORDER))
+            .when(speaky_core::speaker::enrolled(), |row| {
+                let busy = self.recording.is_some() || self.transcribing;
+                row.child(
+                    button(
+                        if self.voice.speaker_bypass {
+                            "声纹关"
+                        } else {
+                            "声纹开"
+                        },
+                        !self.voice.speaker_bypass,
+                    )
+                    .id("verify-speaker")
+                    .when(busy, |b| b.opacity(0.5).cursor_default())
+                    .when(!busy, |b| {
+                        b.on_click(cx.listener(|view, _, _, cx| {
+                            view.voice.pause();
+                            view.voice.speaker_bypass = !view.voice.speaker_bypass;
+                            view.status = if view.voice.speaker_bypass {
+                                "本次运行允许任何人唤醒，重启将恢复声纹验证。"
+                            } else {
+                                "唤醒与结束时在本机验证声纹。"
+                            }
+                            .into();
+                            cx.notify();
+                        }))
+                    }),
+                )
+            })
             .child(
                 button(if on { "关闭监听" } else { "开启监听" }, on)
                     .id("toggle-voice")
@@ -183,7 +212,8 @@ impl Speaky {
         } else if !self.voice.opening {
             self.voice.opening = true;
             let generation = self.voice.generation;
-            let task = cx.background_spawn(async { Listener::open() });
+            let verify = speaky_core::speaker::enrolled() && !self.voice.speaker_bypass;
+            let task = cx.background_spawn(async move { Listener::open(verify) });
             cx.spawn(async move |entity, cx| {
                 let result = task.await;
                 let _ = entity.update(cx, |v, cx| {

@@ -21,3 +21,6 @@ pub mod wave;
 
 #[cfg(target_os = "macos")]
 pub mod hands_free;
+
+#[cfg(target_os = "macos")]
+pub mod speaker;
