@@ -50,6 +50,7 @@ jobs:
               Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
           if (!$fxc) { throw 'Windows SDK fxc.exe is required.' }
           $env:GPUI_FXC_PATH = $fxc.FullName
+          "GPUI_FXC_PATH=$env:GPUI_FXC_PATH" >> $env:GITHUB_ENV
           cargo build --release --locked -p speaky-gpui --features windows-hands-free
       - name: Compile Windows core tests
         shell: pwsh
@@ -71,6 +72,10 @@ jobs:
         timeout-minutes: 6
         shell: pwsh
         run: cargo test --release --locked -p speaky-core --features windows-hands-free,local-packs --lib -- --test-threads=1
+      - name: Exercise default-microphone reconnect and cancellation
+        timeout-minutes: 6
+        shell: pwsh
+        run: cargo test --release --locked -p speaky-gpui --features windows-hands-free --bin speaky-gpui hands_free::tests::
       - name: Install public keyword and speaker models
         timeout-minutes: 6
         shell: pwsh
