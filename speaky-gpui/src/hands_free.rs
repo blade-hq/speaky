@@ -6,6 +6,7 @@ use speaky_core::hands_free::{Action, Listener, Signal, Turn};
 pub(super) struct Voice {
     enabled: bool,
     speaker_bypass: bool,
+    rescue: bool,
     listener: Option<Listener>,
     opening: bool,
     generation: u64,
@@ -26,13 +27,15 @@ impl Speaky {
     pub(super) fn voice_controls(&self, cx: &mut Context<Self>) -> Div {
         let on = self.voice.enabled;
         let state = if !on {
-            "说「卡巴斯基」开始，待机仅在本机检测"
+            "说「卡巴斯基」开始，再说一次结束"
         } else if self.voice.pending.is_some() {
             "等待「确认提交」 · 20 秒内有效"
         } else if self.recording.is_some() {
-            "说「完毕卡巴斯基」或「取消卡巴斯基」"
-        } else if self.voice.listener.is_some() {
-            "正在听唤醒词 · 卡巴斯基"
+            "说「卡巴斯基」结束，或「取消卡巴斯基」"
+        } else if let Some(listener) = &self.voice.listener {
+            listener
+                .rescue_status()
+                .unwrap_or("正在听唤醒词 · 卡巴斯基")
         } else if self.voice.opening {
             "正在准备麦克风…"
         } else {
@@ -41,6 +44,37 @@ impl Speaky {
         home_command("免手听写", state, if on { ACCENT } else { MUTED })
             .border_t_1()
             .border_color(rgb(BORDER))
+            .when(
+                !self.voice.speaker_bypass && speaky_core::separation::accelerated(),
+                |row| {
+                    let busy = self.recording.is_some() || self.transcribing;
+                    row.child(
+                        button(
+                            if self.voice.rescue {
+                                "抗干扰开"
+                            } else {
+                                "抗干扰关"
+                            },
+                            self.voice.rescue,
+                        )
+                        .id("rescue-wake")
+                        .when(busy, |b| b.opacity(0.5).cursor_default())
+                        .when(!busy, |b| {
+                            b.on_click(cx.listener(|view, _, _, cx| {
+                                view.voice.pause();
+                                view.voice.rescue = !view.voice.rescue;
+                                view.status = if view.voice.rescue {
+                                    "GPU 辅助识别开始和结束，会增加耗电。听写仍使用原声。"
+                                } else {
+                                    "已关闭抗干扰唤醒。"
+                                }
+                                .into();
+                                cx.notify();
+                            }))
+                        }),
+                    )
+                },
+            )
             .when(speaky_core::speaker::enrolled(), |row| {
                 let busy = self.recording.is_some() || self.transcribing;
                 row.child(
@@ -58,6 +92,7 @@ impl Speaky {
                         b.on_click(cx.listener(|view, _, _, cx| {
                             view.voice.pause();
                             view.voice.speaker_bypass = !view.voice.speaker_bypass;
+                            view.voice.rescue = false;
                             view.status = if view.voice.speaker_bypass {
                                 "本次运行允许任何人唤醒，重启将恢复声纹验证。"
                             } else {
@@ -179,7 +214,12 @@ impl Speaky {
                 cx.notify();
                 return;
             }
-            if let Some(prefix) = listener.poll() {
+            let before = listener.rescue_status();
+            let prefix = listener.poll();
+            if before != listener.rescue_status() {
+                cx.notify();
+            }
+            if let Some(prefix) = prefix {
                 if matches!(Target::capture(),Err(e) if e==mac_dictation::SECURE) {
                     self.voice.pending = None;
                     self.status = mac_dictation::SECURE.into();
@@ -213,7 +253,8 @@ impl Speaky {
             self.voice.opening = true;
             let generation = self.voice.generation;
             let verify = speaky_core::speaker::enrolled() && !self.voice.speaker_bypass;
-            let task = cx.background_spawn(async move { Listener::open(verify) });
+            let rescue = self.voice.rescue;
+            let task = cx.background_spawn(async move { Listener::open(verify, rescue) });
             cx.spawn(async move |entity, cx| {
                 let result = task.await;
                 let _ = entity.update(cx, |v, cx| {
@@ -292,7 +333,7 @@ impl Speaky {
                                 Action::SelectAll => Some('a'),
                                 Action::Submit => {
                                     let value = target.snapshot()?;
-                                    let prompt = "请在 20 秒内唤醒并说「确认提交」，再说结束词";
+                                    let prompt = "请在 20 秒内说「卡巴斯基，确认提交，卡巴斯基」";
                                     clipboard_notice::notify(cx, prompt)?;
                                     v.voice.pending = Some((target, value, Instant::now()));
                                     return Ok(prompt.into());

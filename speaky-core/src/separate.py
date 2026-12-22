@@ -20,15 +20,26 @@ def rms(x):
     return np.sqrt(np.mean(x * x))
 
 
+def separator(root):
+    # The Rust launcher prepends the pinned MLX backend on Apple Silicon.
+    backend = globals().get("GPU")
+    if backend is not None:
+        model = backend(root / "mossformer.onnx")
+        return model.run
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 6
+    model = ort.InferenceSession(str(root / "mossformer.onnx"), options,
+                                 providers=["CPUExecutionProvider"])
+
+    return lambda x: model.run(None, {"mix": x})[0]
+
+
 def separate(audio, root):
     reference = unit(np.array(json.loads((root / "campplus-v1.json").read_text())))
     extractor = so.SpeakerEmbeddingExtractor(
         so.SpeakerEmbeddingExtractorConfig(model=str(root / "campplus.onnx"))
     )
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = 6
-    model = ort.InferenceSession(str(root / "mossformer.onnx"), options,
-                                 providers=["CPUExecutionProvider"])
+    infer = separator(root)
 
     def score(x):
         stream = extractor.create_stream()
@@ -46,7 +57,7 @@ def separate(audio, root):
         if power < 1e-5:
             continue
         normalized = np.pad(x * .05 / power, (0, SIZE - len(x)))
-        tracks = model.run(None, {"mix": normalized[None].astype("f")})[0][:, :len(x)]
+        tracks = infer(normalized[None].astype("f"))[:, :len(x)]
         levels = np.array([rms(z) for z in tracks])
         if not np.isfinite(levels).all() or max(levels) < 1e-6:
             continue

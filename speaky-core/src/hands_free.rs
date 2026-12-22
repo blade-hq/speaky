@@ -14,11 +14,15 @@ use std::{
 const WAKE: &str = "卡巴斯基";
 const RATE: usize = 16000;
 
+mod rescue;
+
 struct Detector {
     model: KeywordSpotter,
     stream: OnlineStream,
     tail: VecDeque<i16>,
     peak: f32,
+    strict: bool,
+    ending: bool,
     verifier: Option<crate::speaker::Verifier>,
 }
 impl Detector {
@@ -41,8 +45,8 @@ impl Detector {
         };
         let mut c = KeywordSpotterConfig {
             max_active_paths: 16,
-            keywords_score: 2.0,
-            keywords_threshold: 0.05,
+            keywords_score: if ending { 2.5 } else { 2.0 },
+            keywords_threshold: if ending { 0.02 } else { 0.05 },
             keywords_buf: Some(if ending { stop } else { wake }.trim().to_owned()),
             ..Default::default()
         };
@@ -58,11 +62,15 @@ impl Detector {
             stream,
             tail: VecDeque::new(),
             peak: 0.,
+            strict: false,
+            ending,
             verifier: None,
         })
     }
     fn verified(&mut self) -> bool {
-        self.verifier.as_mut().is_none_or(|v| v.matches())
+        self.verifier
+            .as_mut()
+            .is_none_or(|v| v.matches(self.strict))
     }
     fn feed(&mut self, pcm: &[i16]) -> Option<(String, Vec<i16>)> {
         if let Some(v) = &mut self.verifier {
@@ -95,7 +103,7 @@ impl Detector {
                 let prefix = self.tail.drain(..).collect();
                 self.stream = self.model.create_stream();
                 self.peak = 0.;
-                if hit.keyword == WAKE && !self.verified() {
+                if !self.ending && hit.keyword == WAKE && !self.verified() {
                     return None;
                 }
                 return Some((hit.keyword, prefix));
@@ -106,6 +114,7 @@ impl Detector {
 }
 
 pub struct Listener {
+    rescue: Option<rescue::Rescue>,
     mic: AudioRecorder,
     detector: Detector,
     ending: Detector,
@@ -113,11 +122,12 @@ pub struct Listener {
     last_input: std::time::Instant,
 }
 impl Listener {
-    pub fn open(verify_speaker: bool) -> Result<Self, String> {
+    pub fn open(verify_speaker: bool, enable_rescue: bool) -> Result<Self, String> {
         let config = Config::load().map_err(|e| e.to_string())?;
         engines::recognition_engine(&config)?;
         let mut detector = Detector::load(false)?;
         if verify_speaker {
+            detector.strict = enable_rescue;
             detector.verifier = Some(crate::speaker::Verifier::load()?);
         }
         let ending = Detector::load(true)?;
@@ -130,10 +140,22 @@ impl Listener {
         mic.listen()?;
         Ok(Self {
             mic,
+            rescue: (verify_speaker && enable_rescue).then(rescue::Rescue::new),
             detector,
             ending,
             config,
             last_input: std::time::Instant::now(),
+        })
+    }
+    pub fn rescue_status(&self) -> Option<&'static str> {
+        self.rescue.as_ref().map(|r| {
+            if r.failed {
+                "分离失败，普通唤醒可用"
+            } else if r.ready {
+                "抗干扰唤醒中 · 卡巴斯基"
+            } else {
+                "GPU 预热中，普通唤醒可用"
+            }
         })
     }
     pub fn stalled(&self) -> bool {
@@ -148,6 +170,7 @@ impl Listener {
         self.detector
             .feed(&pcm)
             .and_then(|(word, prefix)| (word == WAKE).then_some(prefix))
+            .or_else(|| self.rescue.as_mut()?.feed(&pcm))
     }
     pub fn begin(mut self, path: PathBuf, prefix: &[i16]) -> (session::DurableRecorder, Turn) {
         if let Some(mut v) = self.detector.verifier.take() {
@@ -155,10 +178,9 @@ impl Listener {
             self.ending.verifier = Some(v);
         }
         self.mic.promote(prefix);
-        (
-            session::from_listener(self.mic, path),
-            Turn::new(self.ending, self.config, prefix.len()),
-        )
+        let mut turn = Turn::new(self.ending, self.config, prefix.len());
+        turn.attach_rescue(self.rescue);
+        (session::from_listener(self.mic, path), turn)
     }
 }
 
@@ -191,16 +213,15 @@ fn parse(source: &str, spoken_stop: bool) -> Result<Action, String> {
             if before.ends_with("取消") {
                 return Ok(Action::Cancel);
             }
-            if let Some(content) = before
+            let content = before
                 .strip_suffix("完毕")
                 .or_else(|| before.strip_suffix("说完了"))
-            {
-                body = content
-                    .trim()
-                    .trim_end_matches(['，', ',', '、'])
-                    .trim_end();
-                ended = true;
-            }
+                .unwrap_or(before);
+            body = content
+                .trim()
+                .trim_end_matches(['，', ',', '、'])
+                .trim_end();
+            ended = true;
             break;
         }
     }
@@ -229,6 +250,8 @@ pub enum Signal {
     Cancel,
 }
 pub struct Turn {
+    rescue: Option<rescue::Rescue>,
+    pending_end: Option<std::time::Instant>,
     detector: Detector,
     config: Config,
     live: Option<VolcRealtimeSession>,
@@ -256,6 +279,8 @@ impl Turn {
                 .start_realtime(Box::new(move |s| *partial.lock().unwrap() = s.to_owned()))
         });
         Self {
+            rescue: None,
+            pending_end: None,
             detector,
             config,
             live,
@@ -268,6 +293,12 @@ impl Turn {
             elapsed: 0,
             last_input: std::time::Instant::now(),
         }
+    }
+    fn attach_rescue(&mut self, mut rescue: Option<rescue::Rescue>) {
+        if let Some(worker) = &mut rescue {
+            worker.reset();
+        }
+        self.rescue = rescue;
     }
     pub fn live(&self) -> bool {
         self.live.is_some()
@@ -300,7 +331,7 @@ impl Turn {
         }
         // A complete spoken suffix in a live hypothesis can recover a missed
         // local keyword. No action runs until the FINAL text confirms it.
-        if self.live.is_some() {
+        if self.live.is_some() && self.pending_end.is_none() {
             let partial = self.partial();
             if let Ok(action) = parse(&partial, true) {
                 if action == Action::Cancel {
@@ -315,6 +346,10 @@ impl Turn {
     // streaming indefinitely. Cancel is always available to any speaker.
     fn request_stop(&mut self) -> Signal {
         if !self.detector.verified() {
+            if self.rescue.as_ref().is_some_and(|r| r.ready && !r.failed) {
+                self.pending_end.get_or_insert_with(std::time::Instant::now);
+                return Signal::Continue;
+            }
             return Signal::Cancel;
         }
         self.spoken_stop = true;
@@ -339,14 +374,27 @@ impl Turn {
             }
             self.heard |= self.voiced >= RATE / 12;
         }
-        if let Some((word, _)) = self.detector.feed(pcm) {
-            match word.as_str() {
-                "取消卡巴斯基" => return Signal::Cancel,
-                "说完了卡巴斯基" | "完毕卡巴斯基" => {
-                    return self.request_stop();
-                }
-                _ => {}
-            }
+        let separated = self.rescue.as_mut().is_some_and(|r| r.feed(pcm).is_some());
+        if self
+            .pending_end
+            .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(500))
+        {
+            return Signal::Cancel;
+        }
+        let hit = self.detector.feed(pcm);
+        if hit.as_ref().is_some_and(|(word, _)| word == "取消卡巴斯基") {
+            return Signal::Cancel;
+        }
+        if separated {
+            self.spoken_stop = true;
+            return Signal::Stop;
+        }
+        if self.pending_end.is_none()
+            && hit.is_some_and(|(word, _)| {
+                matches!(word.as_str(), WAKE | "说完了卡巴斯基" | "完毕卡巴斯基")
+            })
+        {
+            return self.request_stop();
         }
         if !self.heard && self.elapsed >= 5 * RATE {
             Signal::Cancel
@@ -387,6 +435,84 @@ impl Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires local MLX, speaker profile and symmetric start/stop PCM clips"]
+    fn mixed_turns() {
+        let dir = std::env::var("SPEAKY_MIXED_TURNS").unwrap();
+        let mut r = rescue::Rescue::new();
+        let boot = std::time::Instant::now();
+        while !r.ready {
+            r.feed(&[]);
+            assert!(!r.failed && boot.elapsed().as_secs() < 45);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut passed = 0;
+        for i in 0..3 {
+            let pcm: Vec<i16> = std::fs::read(format!("{dir}/{i}.pcm"))
+                .unwrap()
+                .chunks_exact(2)
+                .map(|v| i16::from_le_bytes([v[0], v[1]]))
+                .collect();
+            let mut raw = Detector::load(false).unwrap();
+            raw.strict = true;
+            raw.verifier = Some(crate::speaker::Verifier::load().unwrap());
+            let mut config = Config::default();
+            config.engine.current = "local".into();
+            let mut end = Detector::load(true).unwrap();
+            end.verifier = Some(crate::speaker::Verifier::load().unwrap());
+            let mut turn = Turn::new(end, config, 0);
+            let mut worker = Some(r);
+            let mut opened = None;
+            let mut closed = None;
+            let start = std::time::Instant::now();
+            for (index, x) in pcm.chunks(1040).enumerate() {
+                let target = std::time::Duration::from_millis(65 * (index as u64 + 1));
+                std::thread::sleep(target.saturating_sub(start.elapsed()));
+                if opened.is_none() {
+                    if raw.feed(x).is_some() || worker.as_mut().unwrap().feed(x).is_some() {
+                        opened = Some(start.elapsed().as_millis());
+                        turn.attach_rescue(worker.take());
+                    }
+                } else {
+                    let signal = turn.detect(x);
+                    if signal != Signal::Continue {
+                        closed = Some((start.elapsed().as_millis(), signal));
+                        break;
+                    }
+                }
+            }
+            println!("mix {i}: {opened:?} {closed:?}");
+            if matches!(opened, Some(2550..=3310))
+                && matches!(closed, Some((9200..=10000, Signal::Stop)))
+            {
+                passed += 1;
+            }
+            r = turn.rescue.take().or(worker).unwrap();
+            r.reset();
+        }
+        assert_eq!(passed, 3);
+    }
+
+    #[test]
+    fn symmetric_wake_and_stop() {
+        assert_eq!(
+            parse("卡巴斯基，帮我看一下，卡巴斯基。", true),
+            Ok(Action::Text("帮我看一下".into()))
+        );
+        assert_eq!(parse("控制复制卡巴司机", true), Ok(Action::Copy));
+        assert_eq!(parse("确认提交，卡巴斯基。", true), Ok(Action::Confirm));
+        assert_eq!(
+            parse("卡巴斯基，先别发送，取消卡巴斯基。", true),
+            Ok(Action::Cancel)
+        );
+        for invalid in [
+            "卡巴斯基",
+            "卡巴斯基，卡巴斯基",
+            "控制提交，卡巴斯基，等一下",
+        ] {
+            assert!(parse(invalid, true).is_err());
+        }
+    }
     #[test]
     fn punctuation_and_controls() {
         assert_eq!(
@@ -446,6 +572,8 @@ mod tests {
                 (8, Signal::Stop),
                 (9, Signal::Stop),
                 (10, Signal::Cancel),
+                (13, Signal::Stop),
+                (14, Signal::Stop),
                 (0, Signal::Cancel),
             ] {
                 let data = std::fs::read(format!(
@@ -523,8 +651,9 @@ mod tests {
                 println!("gain {scale} phase {offset}: {start:?} {stop:?}");
                 if start.is_some_and(|t| (t - expected).abs() < 0.55) {
                     hits += 1;
-                    if stop.is_some_and(|(word, t)| word == "完毕卡巴斯基" && t > expected + 1.0)
-                    {
+                    if stop.is_some_and(|(word, t)| {
+                        matches!(word.as_str(), WAKE | "完毕卡巴斯基") && t > expected + 1.0
+                    }) {
                         stops += 1
                     }
                 }

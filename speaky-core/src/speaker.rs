@@ -114,9 +114,11 @@ impl Verifier {
             .drain(..(self.samples.len() + tail.len()).saturating_sub(WINDOW));
         self.samples.extend(tail);
     }
-    pub(crate) fn matches(&mut self) -> bool {
+    pub(crate) fn matches(&mut self, strict: bool) -> bool {
+        // With separation enabled, leave ambiguous mixed clips for the per-track check.
+        let threshold = if strict { 0.52 } else { THRESHOLD };
         embed(&self.extractor, self.samples.make_contiguous())
-            .is_some_and(|x| dot(&x, &self.reference) >= THRESHOLD)
+            .is_some_and(|x| dot(&x, &self.reference) >= threshold)
     }
     pub(crate) fn clear(&mut self) {
         self.samples.clear()

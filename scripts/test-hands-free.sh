@@ -15,6 +15,8 @@ sample 0 '卡巴斯基'
 sample 8 '卡巴斯基，帮我检查一下最近三天的提交，先不要修改代码，完毕卡巴斯基'
 sample 9 '卡巴斯基打开浏览器说完了卡巴斯基'
 sample 10 '卡巴斯基，先别发送，取消卡巴斯基'
+sample 13 '卡巴斯基，明天上午开会，卡巴斯基'
+sample 14 '卡巴斯基打开浏览器卡巴斯基'
 cargo test --locked -p speaky-core hands_free::tests::replay -- --ignored
 if [ "${1:-}" = --cloud ]; then
   ln -s "$profile/config.yaml" "$tmp/config.yaml"

@@ -13,17 +13,42 @@ pub fn available() -> bool {
             .all(|p| root.join(p).is_file())
 }
 
+pub fn accelerated() -> bool {
+    available()
+        && Config::config_dir()
+            .join("speaker/separation/mlx-ready")
+            .is_file()
+}
+
 pub fn extract(source: &Path) -> Result<PathBuf, String> {
     if !available() {
         return Err("请先登记声纹并安装本地分离模型。".into());
     }
     let root = Config::config_dir().join("speaker");
-    let output = Command::new(root.join("separation/bin/python"))
-        .args(["-I", "-c", include_str!("separate.py")])
-        .arg(source)
-        .arg(&root)
-        .output()
-        .map_err(|e| format!("无法启动本地分离程序，{e}"))?;
+    let run = |script: &str| {
+        Command::new(root.join("separation/bin/python"))
+            .args(["-I", "-c", script])
+            .arg(source)
+            .arg(&root)
+            .output()
+            .map_err(|e| format!("无法启动本地分离程序，{e}"))
+    };
+    let cpu = include_str!("separate.py");
+    let output = if accelerated() {
+        let gpu = run(concat!(
+            include_str!("mossformer_mlx.py"),
+            "\n",
+            include_str!("separate.py")
+        ))?;
+        // A missing GPU runtime or a Metal error must not disable history extraction.
+        if matches!(gpu.status.code(), Some(0 | 3 | 4)) {
+            gpu
+        } else {
+            run(cpu)?
+        }
+    } else {
+        run(cpu)?
+    };
     match output.status.code() {
         Some(3) => return Err("未找到能可靠匹配声纹的片段，已保留原声。".into()),
         Some(4) => return Err("请选择至少 1 秒的 16 kHz 单声道录音。".into()),
