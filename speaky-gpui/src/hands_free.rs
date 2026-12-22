@@ -64,7 +64,7 @@ impl Speaky {
                                 view.voice.pause();
                                 view.voice.rescue = !view.voice.rescue;
                                 view.status = if view.voice.rescue {
-                                    "GPU 辅助识别开始和结束，会增加耗电。听写仍使用原声。"
+                                    "多人说话时按需调用 GPU 核对起停词，耗电会增加。听写仍使用原声。"
                                 } else {
                                     "已关闭抗干扰唤醒。"
                                 }

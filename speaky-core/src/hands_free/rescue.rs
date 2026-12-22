@@ -10,17 +10,20 @@ use std::{
 };
 
 const WINDOW: usize = 13 * 256 * 8 - 1536;
-const STRIDE: usize = RATE * 195 / 1000;
+const STRIDE: usize = RATE * 260 / 1000;
 const MAX_AGE: usize = RATE * 4 / 10;
 
 struct Frame {
     end: usize,
     queued: Instant,
+    ending: bool,
     pcm: Vec<i16>,
 }
 
 enum Reply {
     Ready,
+    #[cfg(test)]
+    Separated,
     Hit(usize, Instant),
 }
 
@@ -31,7 +34,10 @@ pub(super) struct Rescue {
     pub failed: bool,
     tail: VecDeque<i16>,
     total: usize,
+    ending: bool,
     last: usize,
+    #[cfg(test)]
+    separated: usize,
 }
 
 impl Rescue {
@@ -49,12 +55,16 @@ impl Rescue {
             failed: false,
             tail: VecDeque::with_capacity(WINDOW),
             total: 0,
+            ending: false,
             last: 0,
+            #[cfg(test)]
+            separated: 0,
         }
     }
 
     // Invalidate both pending worker replies and the previous phrase's audio.
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self, ending: bool) {
+        self.ending = ending;
         self.tail.clear();
         self.total += MAX_AGE + 1;
         self.last = self.total;
@@ -70,6 +80,8 @@ impl Rescue {
         loop {
             match self.rx.try_recv() {
                 Ok(Reply::Ready) => self.ready = true,
+                #[cfg(test)]
+                Ok(Reply::Separated) => self.separated += 1,
                 Ok(Reply::Hit(end, queued)) => {
                     let age = self.total.saturating_sub(end);
                     if age <= MAX_AGE && queued.elapsed() <= Duration::from_millis(400) {
@@ -85,16 +97,11 @@ impl Rescue {
                 }
             }
         }
-        if self.ready
-            && self.total - self.last >= STRIDE
-            && self.tail.len() >= RATE
-            && self
-                .tail
-                .iter()
-                .rev()
-                .take(STRIDE * 2)
-                .any(|s| s.unsigned_abs() > 96)
-        {
+        if self.ready && self.total - self.last >= STRIDE && self.tail.len() >= RATE {
+            if !varying_sound(self.tail.make_contiguous()) {
+                self.last = self.total;
+                return None;
+            }
             let mut samples = vec![0; WINDOW - self.tail.len()];
             samples.extend(&self.tail);
             if self
@@ -102,6 +109,7 @@ impl Rescue {
                 .try_send(Frame {
                     end: self.total,
                     queued: Instant::now(),
+                    ending: self.ending,
                     pcm: samples,
                 })
                 .is_ok()
@@ -111,6 +119,22 @@ impl Rescue {
         }
         None
     }
+}
+
+// The primary KWS stream always sees every sample. Only consider spending
+// power on the second pass if at least three 20 ms frames stand out from
+// the background. A single click, DC or stationary fan need no separation.
+fn varying_sound(pcm: &[i16]) -> bool {
+    let mut levels = [0u64; 32];
+    for (level, frame) in levels.iter_mut().zip(pcm.rchunks_exact(320)) {
+        *level = frame
+            .iter()
+            .map(|&x| i64::from(x).pow(2) as u64)
+            .sum::<u64>()
+            / 320;
+    }
+    levels.sort_unstable();
+    levels[29] >= 24 * 24 && levels[29] > 2 * levels[6]
 }
 
 // Verify the same separated track that produced the keyword. A different
@@ -131,6 +155,13 @@ fn matched(detector: &mut Detector, track: &[i16]) -> bool {
         }
     }
     false
+}
+
+fn needs_separation(similarity: Option<f32>, ending: bool) -> bool {
+    // A missed stop can leave the mic open. During an active turn keep
+    // trying even when another speaker dominates. Neither cutoff is a
+    // verification threshold: the isolated track still has to match.
+    similarity.is_some_and(|s| s.is_finite() && s < 0.60 && (ending || s >= 0.07))
 }
 
 fn worker(input: Receiver<Frame>, output: mpsc::Sender<Reply>) -> io::Result<()> {
@@ -157,6 +188,18 @@ fn worker(input: Receiver<Frame>, output: mpsc::Sender<Reply>) -> io::Result<()>
         }
         let mut bytes = vec![0; WINDOW * 4];
         for frame in input {
+            // This check only schedules GPU work. It never authorizes a
+            // wake. Clear owner speech stays on the normal KWS path. When
+            // voices may overlap, verify the keyword on the isolated track.
+            let score = detector
+                .verifier
+                .as_ref()
+                .and_then(|v| v.similarity(&frame.pcm));
+            if !needs_separation(score, frame.ending) {
+                continue;
+            }
+            #[cfg(test)]
+            let _ = output.send(Reply::Separated);
             let raw: Vec<u8> = frame.pcm.iter().flat_map(|x| x.to_le_bytes()).collect();
             writer.write_all(&raw)?;
             reader.read_exact(&mut bytes)?;
@@ -185,6 +228,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gate_protects_stops_in_stronger_background_speech() {
+        assert!(!needs_separation(Some(0.04), false));
+        assert!(needs_separation(Some(0.04), true));
+        for ending in [false, true] {
+            assert!(needs_separation(Some(0.20), ending));
+            assert!(!needs_separation(Some(0.80), ending));
+            assert!(!needs_separation(Some(f32::NAN), ending));
+            assert!(!needs_separation(None, ending));
+        }
+    }
+
+    #[test]
+    fn only_sustained_varying_sound_needs_a_second_pass() {
+        let mut audio = vec![0; WINDOW];
+        assert!(!varying_sound(&audio));
+        audio[WINDOW - 400] = i16::MIN;
+        assert!(!varying_sound(&audio));
+        audio.fill(200);
+        assert!(!varying_sound(&audio));
+        audio.fill(5);
+        audio[WINDOW - 1600..].fill(37);
+        assert!(varying_sound(&audio));
+    }
+
+    #[test]
     fn stale_hits_never_promote_audio() {
         let (tx, _input) = mpsc::sync_channel(0);
         let (output, rx) = mpsc::channel();
@@ -195,7 +263,10 @@ mod tests {
             failed: false,
             tail: VecDeque::new(),
             total: 0,
+            ending: false,
             last: 0,
+            #[cfg(test)]
+            separated: 0,
         };
         output.send(Reply::Hit(0, Instant::now())).unwrap();
         assert!(r.feed(&vec![1; MAX_AGE + 1]).is_none());
@@ -206,7 +277,7 @@ mod tests {
         output.send(Reply::Hit(r.total, Instant::now())).unwrap();
         assert_eq!(r.feed(&[2; 520]).unwrap().len(), 2560 + 520);
         output.send(Reply::Hit(r.total, Instant::now())).unwrap();
-        r.reset();
+        r.reset(false);
         assert!(r.feed(&[1]).is_none());
         drop(output);
         assert!(r.feed(&[0]).is_none() && r.failed);
@@ -247,7 +318,7 @@ mod tests {
             normal.strict = true;
             normal.verifier = Some(Verifier::load().unwrap());
             let mut hit = None;
-            r.reset();
+            r.reset(false);
             let start = Instant::now();
             for (n, chunk) in pcm.chunks(1040).enumerate() {
                 let target = Duration::from_millis(65 * (n as u64 + 1));
@@ -270,5 +341,58 @@ mod tests {
             "need positive and negative fixtures"
         );
         assert!(failures.is_empty(), "{failures:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "wall-clock A/B using SPEAKY_POWER_DIR and requested sample sequence, never touches the mic"]
+fn power_replay() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let root = std::path::PathBuf::from(std::env::var("SPEAKY_POWER_DIR").unwrap());
+    let mut gpu = Rescue::new();
+    let boot = Instant::now();
+    while !gpu.ready {
+        gpu.feed(&[]);
+        assert!(!gpu.failed && boot.elapsed().as_secs() < 45);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let epoch = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+    };
+    for mode in std::env::var("SPEAKY_POWER_SEQ").unwrap().split(',') {
+        let (kind, clip) = mode.split_once('-').unwrap();
+        let raw = std::fs::read(root.join(format!("{clip}.pcm"))).unwrap();
+        let pcm: Vec<i16> = raw
+            .chunks_exact(2)
+            .map(|v| i16::from_le_bytes([v[0], v[1]]))
+            .collect();
+        let mut normal = Detector::load(false).unwrap();
+        normal.verifier = Some(Verifier::load().unwrap());
+        normal.strict = kind == "gpu";
+        assert!(matches!(kind, "idle" | "base" | "gpu" | "end"));
+        let before = gpu.separated;
+        gpu.reset(kind == "end");
+        let start = Instant::now();
+        let begin = epoch();
+        for (i, chunk) in pcm.chunks(1040).enumerate() {
+            let due = Duration::from_millis(65 * (i as u64 + 1));
+            std::thread::sleep(due.saturating_sub(start.elapsed()));
+            if kind != "idle" {
+                let _ = normal.feed(chunk);
+            }
+            if matches!(kind, "gpu" | "end") {
+                let _ = gpu.feed(chunk);
+            }
+        }
+        assert!(!gpu.failed);
+        println!(
+            "POWER {mode} {begin} {} {}",
+            epoch(),
+            gpu.separated - before
+        );
     }
 }

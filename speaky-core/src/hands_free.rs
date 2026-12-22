@@ -296,7 +296,7 @@ impl Turn {
     }
     fn attach_rescue(&mut self, mut rescue: Option<rescue::Rescue>) {
         if let Some(worker) = &mut rescue {
-            worker.reset();
+            worker.reset(true);
         }
         self.rescue = rescue;
     }
@@ -488,7 +488,7 @@ mod tests {
                 passed += 1;
             }
             r = turn.rescue.take().or(worker).unwrap();
-            r.reset();
+            r.reset(false);
         }
         assert_eq!(passed, 3);
     }

@@ -14,7 +14,8 @@ import onnx
 
 
 class GPU:
-    def __init__(self, path, groups=32):
+    def __init__(self, path, groups=32, dtype=mx.float32):
+        self.dtype = dtype
         if not 1 <= groups <= 32:
             raise ValueError("unsupported attention length")
         with open(path, "rb") as f:
@@ -53,9 +54,10 @@ class GPU:
                     a = np.where(a == old, new, a)
                 if a.ndim == 1 and a.size == 4 and a[1] == 32:
                     a[1] = groups
-            self.v[k] = mx.array(a.astype("f")) if a.dtype.kind == "f" else a.tolist()
+            self.v[k] = (
+                mx.array(a.astype("f"), dtype=dtype) if a.dtype.kind == "f" else a.tolist()
+            )
         self.out = m.output[0].name
-
 
     def forward(self, x):
         v = self.v.copy()
@@ -139,11 +141,14 @@ class GPU:
         return v[self.out]
 
     def run(self, x):
-        return np.array(self.forward(mx.array(x)))
+        return np.array(self.forward(mx.array(x, dtype=self.dtype)).astype(mx.float32))
 
 
 def serve(path):
-    model = GPU(path, 13)
+    # Only the short-lived online candidates use bfloat16. Its exponent
+    # range covers attention activations which overflow float16. Offline
+    # history extraction continues to use the full precision graph.
+    model = GPU(path, 13, mx.bfloat16)
     model.run(np.zeros((1, model.size), dtype="f"))
     sys.stdout.buffer.write(b"OK")
     sys.stdout.buffer.flush()

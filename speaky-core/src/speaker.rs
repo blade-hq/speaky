@@ -114,6 +114,10 @@ impl Verifier {
             .drain(..(self.samples.len() + tail.len()).saturating_sub(WINDOW));
         self.samples.extend(tail);
     }
+    pub(crate) fn similarity(&self, pcm: &[i16]) -> Option<f32> {
+        let tail = &pcm[pcm.len().saturating_sub(WINDOW)..];
+        embed(&self.extractor, tail).map(|v| dot(&v, &self.reference))
+    }
     pub(crate) fn matches(&mut self, strict: bool) -> bool {
         // With separation enabled, leave ambiguous mixed clips for the per-track check.
         let threshold = if strict { 0.52 } else { THRESHOLD };
