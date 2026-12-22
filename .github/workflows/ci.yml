@@ -66,8 +66,8 @@ jobs:
           if ($binary.Count -ne 1 -or !(Test-Path -LiteralPath $binary[0] -PathType Leaf)) {
               throw 'Expected one speaky-core test executable'
           }
-          $models = Join-Path (Split-Path -Parent $binary[0]) 'voice-models'
-          "VOICE_TEST_MODELS=$models" >> $env:GITHUB_ENV
+          "VOICE_TEST_EXE=$($binary[0])" >> $env:GITHUB_ENV
+          "VOICE_TEST_MODELS=$env:RUNNER_TEMP\public-models" >> $env:GITHUB_ENV
       - name: Run Windows core tests
         timeout-minutes: 6
         shell: pwsh
@@ -81,12 +81,7 @@ jobs:
         timeout-minutes: 6
         shell: pwsh
         run: |
-          # Place models beside the test binary, separate from the empty user profile.
           ./scripts/install-voice.ps1 -Destination $env:VOICE_TEST_MODELS
-      - name: Run offline keyword and speaker inference
-        timeout-minutes: 3
-        shell: pwsh
-        run: cargo test --release --locked -p speaky-core --features windows-hands-free,local-packs --lib bundled_voice_model -- --ignored
       - name: Check portable packaging and enrollment exclusion
         timeout-minutes: 3
         shell: pwsh
@@ -104,3 +99,25 @@ jobs:
                   if ($name -notin $names) { throw "Missing $name" }
               }
           } finally { $archive.Dispose() }
+      - name: Verify native libraries and models inside the extracted package
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          # Running in Cargo's output directory with PATH set can pick up an
+          # incompatible system onnxruntime.dll. Check the package users run.
+          & $env:VOICE_TEST_EXE windows_voice_runtime_paths --ignored --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $unpacked = Join-Path $env:RUNNER_TEMP 'Speaky portable test'
+          [IO.Compression.ZipFile]::ExtractToDirectory("$env:RUNNER_TEMP/windows-smoke.zip", $unpacked)
+          $probe = Join-Path $unpacked 'model-test.exe'
+          Copy-Item -LiteralPath $env:VOICE_TEST_EXE -Destination $probe
+          & $probe windows_voice_runtime_paths --ignored --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $probe bundled_voice_model --ignored --nocapture
+          if ($LASTEXITCODE) {
+              $failure = $LASTEXITCODE
+              # Report each model independently when concurrent loading fails.
+              & $probe speaker::tests::bundled_voice_model --ignored --nocapture
+              & $probe hands_free::tests::bundled_voice_model --ignored --nocapture
+              exit $failure
+          }

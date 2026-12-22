@@ -161,6 +161,39 @@ impl Verifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Cargo's test executable can live outside the application directory.
+    // Windows may then prefer its system ONNX Runtime over an entry in PATH.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reports the native inference libraries loaded by a Windows test process"]
+    fn windows_voice_runtime_paths() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+
+        let exe = std::env::current_exe().unwrap();
+        for name in ["sherpa-onnx-c-api.dll", "onnxruntime.dll"] {
+            let key: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let mut path = vec![0_u16; 32768];
+            // SAFETY: the NUL-terminated module name and output buffer live
+            // across the calls. GetModuleHandleW returns a borrowed handle.
+            let len = unsafe {
+                let module = GetModuleHandleW(key.as_ptr());
+                assert!(!module.is_null(), "{name} not loaded");
+                GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32)
+            } as usize;
+            assert!(len > 0 && len < path.len());
+            let actual = PathBuf::from(OsString::from_wide(&path[..len]));
+            eprintln!("Loaded {}", actual.display());
+            let bundled = exe.with_file_name(name);
+            if bundled.is_file() {
+                assert_eq!(
+                    actual.canonicalize().unwrap(),
+                    bundled.canonicalize().unwrap()
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires the public CAM++ model"]
     fn bundled_voice_model_extracts_a_normalized_embedding() {
