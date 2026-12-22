@@ -64,6 +64,88 @@ impl Speaky {
         .detach();
     }
 
+    fn select_reference(&mut self, task: RecordingTask, cx: &mut Context<Self>) {
+        self.voice.pause();
+        self.transcribing = true;
+        let selected = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                if task == RecordingTask::Enroll {
+                    "登记我的声纹"
+                } else {
+                    "比对原声纹"
+                }
+                .into(),
+            ),
+        });
+        cx.spawn(async move |entity, cx| {
+            let result = match selected.await {
+                Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                    let path = paths.remove(0);
+                    if crate::hands_free::locked() {
+                        Some(Err("已锁屏，未处理录音。".to_owned()))
+                    } else {
+                        let _ = entity.update(cx, |v, cx| {
+                            v.settings.profile.note = Some("正在本机处理录音…".into());
+                            cx.notify();
+                        });
+                        Some(
+                            cx.background_spawn(async move { task.run_file(&path) })
+                                .await,
+                        )
+                    }
+                }
+                Ok(Ok(_)) => None,
+                _ => Some(Err("无法打开录音选择窗口。".to_owned())),
+            };
+            let _ = entity.update(cx, |v, cx| {
+                v.transcribing = false;
+                if let Some(result) = result {
+                    v.status = result.unwrap_or_else(|e| e);
+                    v.settings.profile.note = Some(v.status.clone());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn confirm_profile_removal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.voice.pause();
+        self.transcribing = true;
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            "删除本机声纹和全部麦克风校准？",
+            Some("免手监听将关闭。录音历史和原始文件会保留。"),
+            &[
+                gpui::PromptButton::cancel("取消"),
+                gpui::PromptButton::new("删除声纹"),
+            ],
+            cx,
+        );
+        cx.spawn(async move |entity, cx| {
+            let confirmed = matches!(answer.await, Ok(1));
+            let _ = entity.update(cx, |v, cx| {
+                v.transcribing = false;
+                if confirmed && !crate::hands_free::locked() {
+                    v.voice.disable_for_profile_removal();
+                    let result = speaker::forget();
+                    v.settings.profile.calibrated = false;
+                    v.status = result
+                        .map(|_| "声纹和校准已删除，监听已关闭。".to_owned())
+                        .unwrap_or_else(|e| e);
+                    v.settings.profile.note = Some(v.status.clone());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(crate) fn poll_profile(&mut self, cx: &mut Context<Self>) {
         let Some(recording) = self.recording.as_ref() else {
             return;
@@ -92,7 +174,7 @@ impl Speaky {
             .recording
             .as_ref()
             .is_some_and(|r| matches!(r.destination, RecordingDestination::Profile(..)));
-        let busy = busy || self.unsaved.is_some() || self.diagnostics.checking;
+        let busy = busy || self.starting || self.unsaved.is_some() || self.diagnostics.checking;
         let title = if !enrolled {
             "未登记"
         } else if profile.calibrated {
@@ -191,6 +273,58 @@ impl Speaky {
         }
         if let Some(note) = &profile.note {
             row = row.child(detail(note.clone()).px_4());
+        }
+        if !recording && (speaker::available() || enrolled) {
+            let task = if enrolled {
+                RecordingTask::Test
+            } else {
+                RecordingTask::Enroll
+            };
+            let tools = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .when(speaker::available(), |group| {
+                    group.child(
+                        button(
+                            if enrolled {
+                                "比对录音"
+                            } else {
+                                "用录音登记"
+                            },
+                            false,
+                        )
+                        .id("profile-import")
+                        .when(busy, |b| b.opacity(0.5).cursor_default())
+                        .when(!busy, |b| {
+                            b.on_click(cx.listener(move |v, _, _, cx| {
+                                v.select_reference(task, cx);
+                            }))
+                        }),
+                    )
+                })
+                .when(enrolled, |group| {
+                    group.child(
+                        button("删除声纹", false)
+                            .id("profile-forget")
+                            .when(busy, |b| b.opacity(0.5).cursor_default())
+                            .when(!busy, |b| {
+                                b.on_click(cx.listener(|v, _, window, cx| {
+                                    v.confirm_profile_removal(window, cx);
+                                }))
+                            }),
+                    )
+                });
+            row = row.child(
+                setting_row(
+                    "已有录音",
+                    Some("M4A、WAV、MP3、FLAC。仅在本机读取前 3 分钟，不转写、不另存。"),
+                    tools,
+                )
+                .border_t_1()
+                .border_color(rgb(BORDER)),
+            );
         }
         section("本地声纹", [row])
     }

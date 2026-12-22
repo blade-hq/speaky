@@ -23,11 +23,11 @@ cargo build --locked --manifest-path .\speaky-gpui\Cargo.toml
 适用于 Windows 10/11 x64。解压完整目录，保留与程序同级的 DLL 和 `voice-models` 文件夹。交叉编译试用包内嵌界面着色器源码，由本机 Direct3D 编译。个人配置、声纹和密钥不会随包分发。
 
 1. 打开 `start-windows.cmd`。含 `packs/whisper-base-managed` 的离线包在无配置时默认使用本地 Whisper Base，保留已有配置。建议先选择中文并试转写。精简包需另选本地模型或识别服务。远程服务会收到听写音频。
-2. 如需只识别自己的声音，在「设置 → 本地声纹」点击「登记 32 秒」，在安静处单独讲话。换麦克风后可「测试 8 秒」「校准 32 秒」或「撤销校准」。登记、测试、校准音频保存在本地历史，可手动删除。每个用户配置目录保存一人的主声纹。
+2. 如需只识别自己的声音，在「设置 → 本地声纹」点击「登记 32 秒」，在安静处单独讲话。换麦克风后可「测试 8 秒」「校准 32 秒」或「撤销校准」。现场录制的登记、测试、校准音频保存在本地历史，可手动删除。可直接选择「用录音登记」或「比对录音」，支持 [Symphonia](https://github.com/pdeljanov/Symphonia) 解码的 M4A、WAV、MP3、FLAC。文件只在本机读取前 3 分钟，不另存。每个用户配置目录保存一人的主声纹。
 3. 点击「开启监听」，把光标放在记事本，说「卡巴斯基，明天上午十点开会，卡巴斯基」。等待文字写入，检查原有文字是否保留。说「取消卡巴斯基」可取消本次听写，已录音频仍保存。最后由用户手动发送。
 4. 嘈杂环境下，Whisper Base 可能听错结束词。未确认结束词时不会写入，可在历史中重听或切换引擎重新转写。锁屏会关闭监听。已识别的密码框会阻止语音操作。应用不支持写入或焦点变化时，检查剪贴板提示及历史。本版本不执行语音快捷指令，不提供 Apple Silicon 上的实时人声分离。
 
-通用模型包括 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 中英关键词检测和 [3D-Speaker](https://github.com/modelscope/3D-Speaker) CAM++，推理使用 [ONNX Runtime](https://github.com/microsoft/onnxruntime)。优先使用配置目录中的模型，否则使用便携包内的文件。默认个人配置目录为 `%APPDATA%\speaky\gpui`，可通过 `SPEAKY_CONFIG_DIR` 指定其他目录。退出应用后删除该目录下的 `speaker\campplus-v1.json` 和 `speaker\campplus-microphones-v1.json` 可清除声纹和校准，原始历史录音需另行删除。
+通用模型包括 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 中英关键词检测和 [3D-Speaker](https://github.com/modelscope/3D-Speaker) CAM++，推理使用 [ONNX Runtime](https://github.com/microsoft/onnxruntime)。优先使用配置目录中的模型，否则使用便携包内的文件。默认个人配置目录为 `%APPDATA%\speaky\gpui`，可通过 `SPEAKY_CONFIG_DIR` 指定其他目录。可在「设置 → 本地声纹」确认删除声纹和全部设备校准。手动清理时，退出应用后删除该目录下的 `speaker\campplus-v1.json` 和 `speaker\campplus-microphones-v1.json` 可清除声纹和校准，原始历史录音需另行删除。
 
 从源码构建时使用 x64 工具链及前述 Windows SDK，以下命令适用于默认 target 目录。已有便携包无需执行。模型安装脚本可用 `-OfflineSource` 指定含两个原始下载文件的离线目录。
 

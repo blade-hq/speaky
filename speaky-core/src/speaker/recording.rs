@@ -17,24 +17,41 @@ impl RecordingTask {
 
     pub fn run(self, device: Option<&str>, wav: &[u8]) -> Result<String, String> {
         let pcm = crate::audio::AudioRecorder::recorded_frames(wav)?;
+        self.process(device, &pcm)
+    }
+
+    /// Imported audio has no reliable device identity. Only the primary
+    /// reference is tested, and no microphone calibration can be created.
+    pub fn run_file(self, path: &std::path::Path) -> Result<String, String> {
+        if self == Self::Calibrate {
+            return Err("请用当前麦克风录制校准语音。".into());
+        }
+        if self == Self::Enroll && enrolled() {
+            return Err("已登记过声纹，原声纹保持不变。".into());
+        }
+        let pcm = crate::audio::reference::read(path)?;
+        self.process(None, &pcm)
+    }
+
+    fn process(self, device: Option<&str>, pcm: &[i16]) -> Result<String, String> {
         match self {
             Self::Enroll => {
                 if enrolled() {
                     return Err("已登记过声纹，原声纹保持不变。".into());
                 }
-                let count = enroll(&pcm)?;
+                let count = enroll(pcm)?;
                 Ok(format!("本机声纹已登记，采用了 {} 秒录音。", count * 4))
             }
             Self::Calibrate => {
                 let name = device.ok_or("无法确定实际使用的麦克风，未校准。")?;
-                let count = calibrate(name, &pcm)?;
+                let count = calibrate(name, pcm)?;
                 Ok(format!(
                     "已为「{name}」校准，采用了 {} 秒录音。原声纹保持不变。",
                     count * 4
                 ))
             }
             Self::Test => {
-                let (original, current) = check(device, &pcm)?;
+                let (original, current) = check(device, pcm)?;
                 let message = if current >= 0.52 {
                     "匹配清晰"
                 } else if current >= THRESHOLD {
@@ -42,10 +59,12 @@ impl RecordingTask {
                 } else {
                     "匹配较弱，请检查输入设备或校准"
                 };
-                let name = device.unwrap_or("当前设备");
-                Ok(format!(
-                    "「{name}」{message}。相似度 {current:.2}，原声纹 {original:.2}。"
-                ))
+                Ok(match device {
+                    Some(name) => {
+                        format!("「{name}」{message}。相似度 {current:.2}，原声纹 {original:.2}。")
+                    }
+                    None => format!("{message}。与原声纹的相似度为 {original:.2}。"),
+                })
             }
         }
     }
@@ -63,6 +82,31 @@ mod tests {
         ] {
             assert!(task.run(Some("mic"), b"not a wave file").is_err());
         }
+    }
+
+    #[test]
+    fn file_selection_cannot_calibrate_the_current_mic() {
+        let result = RecordingTask::Calibrate.run_file(std::path::Path::new("does-not-exist"));
+        assert_eq!(result.unwrap_err(), "请用当前麦克风录制校准语音。");
+    }
+
+    #[test]
+    #[ignore = "requires isolated config, CAM++ and explicitly selected reference and test audio"]
+    fn file_enrollment_round_trip() {
+        let root = PathBuf::from(std::env::var_os("SPEAKY_PROFILE_TEST_DIR").unwrap());
+        assert_eq!(Config::config_dir(), root);
+        assert!(!enrolled());
+        let first = PathBuf::from(std::env::var_os("SPEAKY_PROFILE_REFERENCE").unwrap());
+        let second = PathBuf::from(std::env::var_os("SPEAKY_PROFILE_CHECK").unwrap());
+        println!("{}", RecordingTask::Enroll.run_file(&first).unwrap());
+        let reference = std::fs::read(profile_path()).unwrap();
+        let saved: Vec<f32> = serde_json::from_slice(&reference).unwrap();
+        assert_eq!(saved.len(), DIM);
+        assert!((dot(&saved, &saved) - 1.0).abs() < 1e-4);
+        assert!(RecordingTask::Enroll.run_file(&second).is_err());
+        println!("{}", RecordingTask::Test.run_file(&second).unwrap());
+        assert_eq!(reference, std::fs::read(profile_path()).unwrap());
+        assert!(drafts::list().is_empty());
     }
 
     #[test]

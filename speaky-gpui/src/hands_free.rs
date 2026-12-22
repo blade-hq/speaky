@@ -27,6 +27,13 @@ pub(super) struct Voice {
     config_time: Option<std::time::SystemTime>,
 }
 impl Voice {
+    pub(super) fn disable_for_profile_removal(&mut self) {
+        self.pause();
+        self.enabled = false;
+        self.speaker_bypass = false;
+        self.rescue = false;
+    }
+
     pub(super) fn pause(&mut self) {
         self.generation += 1;
         self.listener = None;

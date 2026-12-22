@@ -41,7 +41,7 @@ if ($VoiceModels) {
         'wake/zh-en-3M/joiner.onnx','wake/zh-en-3M/tokens.txt','speaker/campplus.onnx')) {
         $files["voice-models/$name"] = (Get-Item -LiteralPath (Join-Path $VoiceModels $name)).FullName
     }
-    foreach ($name in @('sherpa-onnx-LICENSE', 'onnxruntime-LICENSE')) {
+    foreach ($name in @('sherpa-onnx-LICENSE', 'onnxruntime-LICENSE', 'symphonia-LICENSE')) {
         $notice = Join-Path $VoiceModels $name
         if (Test-Path -LiteralPath $notice -PathType Leaf) { $files["licenses/$name"] = $notice }
     }

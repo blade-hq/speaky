@@ -89,7 +89,7 @@ struct StreamHandle(Option<Stream>);
 /// of the source interval it represents. This provides a small anti-aliasing
 /// low-pass filter and, unlike selecting every Nth source sample, keeps its
 /// phase continuous across CPAL callback boundaries.
-struct AreaResampler {
+pub(super) struct AreaResampler {
     output_interval: u64,
     remaining: u64,
     weighted_sum: f64,
@@ -97,7 +97,7 @@ struct AreaResampler {
 }
 
 impl AreaResampler {
-    fn new(input_rate: u32) -> Self {
+    pub(super) fn new(input_rate: u32) -> Self {
         // Integer phase units avoid long-term drift for rates such as
         // 44.1 kHz that cannot be represented exactly as a floating ratio.
         let output_interval = input_rate as u64;
@@ -109,7 +109,7 @@ impl AreaResampler {
         }
     }
 
-    fn push(&mut self, sample: f64, output: &mut Vec<i16>, gain: f64) {
+    pub(super) fn push(&mut self, sample: f64, output: &mut Vec<i16>, gain: f64) {
         let mut source_weight = SAMPLE_RATE as u64;
         while source_weight > 0 {
             let weight = source_weight.min(self.remaining);
