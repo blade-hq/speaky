@@ -9,6 +9,26 @@ use speaky_core::hands_free::{Action, Listener, Signal, Turn};
 #[cfg(windows)]
 pub(super) use windows::locked;
 
+// Only an already-running default input can enter recovery. A deliberate
+// stop, a lock or a new session always cancels the scheduled attempts.
+struct Reconnect {
+    next: Instant,
+    failures: usize,
+    opened: Option<Instant>,
+}
+
+impl Reconnect {
+    fn retry(&mut self, now: Instant) -> bool {
+        let Some(&delay) = [1, 2, 4, 8].get(self.failures) else {
+            return false;
+        };
+        self.opened = None;
+        self.failures += 1;
+        self.next = now + Duration::from_secs(delay);
+        true
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Voice {
     enabled: bool,
@@ -24,6 +44,7 @@ pub(super) struct Voice {
     finishing: bool,
     last_check: Option<Instant>,
     checking_input: bool,
+    reconnect: Option<Reconnect>,
     config_time: Option<std::time::SystemTime>,
 }
 impl Voice {
@@ -34,8 +55,49 @@ impl Voice {
         self.rescue = false;
     }
 
+    fn reconnect_default(&mut self, now: Instant) {
+        self.pause();
+        self.reconnect = Some(Reconnect {
+            next: now,
+            failures: 0,
+            opened: None,
+        });
+    }
+
+    // Some drivers deliver a single buffer and then stop. A short-lived
+    // open consumes the existing retry budget instead of starting a new one.
+    fn stalled_default(&mut self, now: Instant) -> bool {
+        let previous = self.reconnect.take();
+        self.reconnect_default(now);
+        if previous.is_some() {
+            self.reconnect = previous;
+            return self.failed_to_open(now);
+        }
+        true
+    }
+
+    fn waiting_for_mic(&self, now: Instant) -> bool {
+        self.reconnect
+            .as_ref()
+            .is_some_and(|retry| now < retry.next)
+    }
+
+    fn failed_to_open(&mut self, now: Instant) -> bool {
+        if self
+            .reconnect
+            .as_mut()
+            .is_some_and(|retry| retry.retry(now))
+        {
+            return true;
+        }
+        self.reconnect = None;
+        self.enabled = false;
+        false
+    }
+
     pub(super) fn pause(&mut self) {
         self.generation += 1;
+        self.reconnect = None;
         self.listener = None;
         #[cfg(target_os = "macos")]
         {
@@ -66,12 +128,17 @@ impl Speaky {
             return;
         }
         self.voice.checking_input = true;
+        let generation = self.voice.generation;
         let task = cx.background_spawn(async { audio::AudioRecorder::default_input_name() });
         cx.spawn(async move |entity, cx| {
             let default = task.await;
             let _ = entity.update(cx, |view, cx| {
                 view.voice.checking_input = false;
-                if view.recording.is_some() || view.starting || view.transcribing {
+                if view.voice.generation != generation
+                    || view.recording.is_some()
+                    || view.starting
+                    || view.transcribing
+                {
                     return;
                 }
                 if view
@@ -80,7 +147,7 @@ impl Speaky {
                     .as_ref()
                     .is_some_and(|l| l.default_changed(default.as_deref()))
                 {
-                    view.voice.pause();
+                    view.voice.reconnect_default(Instant::now());
                     view.status = "默认麦克风已更换，正在重新连接。".into();
                     cx.notify();
                 }
@@ -121,6 +188,8 @@ impl Speaky {
                 } else {
                     "正在听唤醒词 · 卡巴斯基"
                 })
+        } else if self.voice.reconnect.is_some() {
+            "正在重连默认麦克风…"
         } else if self.voice.opening {
             "正在准备麦克风…"
         } else {
@@ -235,6 +304,9 @@ impl Speaky {
                 .ok();
             if modified != self.voice.config_time {
                 self.voice.config_time = modified;
+                if self.voice.reconnect.is_some() {
+                    self.voice.pause();
+                }
                 self.voice.listener = None;
             }
         }
@@ -288,14 +360,33 @@ impl Speaky {
         }
         if let Some(listener) = &mut self.voice.listener {
             if listener.stalled() {
-                self.voice.pause();
-                self.voice.enabled = false;
-                self.status = "麦克风未响应，请检查设备并重新开启监听。".into();
+                if listener.follows_default() {
+                    self.status = if self.voice.stalled_default(Instant::now()) {
+                        "默认麦克风未响应，正在重新连接。"
+                    } else {
+                        "默认麦克风持续无响应，已关闭监听。"
+                    }
+                    .into();
+                } else {
+                    self.voice.pause();
+                    self.voice.enabled = false;
+                    self.status = "指定的麦克风未响应，请检查设备并重新开启监听。".into();
+                }
                 cx.notify();
                 return;
             }
             let before = listener.rescue_status();
             let prefix = listener.poll();
+            if prefix.is_some()
+                || self
+                    .voice
+                    .reconnect
+                    .as_ref()
+                    .and_then(|retry| retry.opened)
+                    .is_some_and(|opened| opened.elapsed() >= Duration::from_secs(5))
+            {
+                self.voice.reconnect = None;
+            }
             if before != listener.rescue_status() {
                 cx.notify();
             }
@@ -341,7 +432,7 @@ impl Speaky {
                 self.show_recording_overlay(cx);
                 cx.notify();
             }
-        } else if !self.voice.opening {
+        } else if !self.voice.opening && !self.voice.waiting_for_mic(Instant::now()) {
             self.voice.opening = true;
             let generation = self.voice.generation;
             let verify = speaky_core::speaker::enrolled() && !self.voice.speaker_bypass;
@@ -355,10 +446,22 @@ impl Speaky {
                         return;
                     }
                     match result {
-                        Ok(listener) => v.voice.listener = Some(listener),
+                        Ok(listener) => {
+                            if let Some(retry) = &mut v.voice.reconnect {
+                                retry.opened = Some(Instant::now());
+                                v.status = "已重新连接默认麦克风。".into();
+                            }
+                            v.voice.listener = Some(listener);
+                        }
                         Err(e) => {
-                            v.voice.enabled = false;
-                            v.status = e;
+                            let reconnecting = v.voice.reconnect.is_some();
+                            v.status = if v.voice.failed_to_open(Instant::now()) {
+                                "等待系统默认麦克风就绪，稍后自动重试。".into()
+                            } else if reconnecting {
+                                format!("重连失败，已关闭监听。{e}")
+                            } else {
+                                e
+                            };
                         }
                     }
                     cx.notify();
@@ -461,9 +564,69 @@ fn still_valid(expected: &str, current: Result<String, String>, elapsed: Duratio
     elapsed <= Duration::from_secs(20) && current.as_deref() == Ok(expected)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_input_reconnect_is_delayed_and_bounded() {
+        let mut voice = Voice {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut now = Instant::now();
+        voice.reconnect_default(now);
+        assert!(!voice.waiting_for_mic(now));
+        for delay in [1, 2, 4, 8] {
+            assert!(voice.failed_to_open(now));
+            assert!(voice.enabled);
+            now += Duration::from_secs(delay);
+            assert!(voice.waiting_for_mic(now - Duration::from_millis(1)));
+            assert!(!voice.waiting_for_mic(now));
+        }
+        assert!(!voice.failed_to_open(now));
+        assert!(!voice.enabled);
+        assert!(voice.reconnect.is_none());
+    }
+
+    #[test]
+    fn a_flapping_device_cannot_trigger_unlimited_reopens() {
+        let mut now = Instant::now();
+        let mut voice = Voice {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(voice.stalled_default(now));
+        for delay in [1, 2, 4, 8] {
+            voice.reconnect.as_mut().unwrap().opened = Some(now);
+            now += Duration::from_secs(3);
+            assert!(voice.stalled_default(now));
+            assert!(voice.waiting_for_mic(now));
+            now += Duration::from_secs(delay);
+            assert!(!voice.waiting_for_mic(now));
+        }
+        assert!(!voice.stalled_default(now));
+        assert!(!voice.enabled);
+    }
+
+    #[test]
+    fn pausing_cancels_pending_and_in_flight_reconnects() {
+        let now = Instant::now();
+        let mut voice = Voice {
+            enabled: true,
+            ..Default::default()
+        };
+        voice.reconnect_default(now);
+        let opening = voice.generation;
+        assert!(voice.failed_to_open(now));
+        voice.pause();
+        assert_ne!(opening, voice.generation);
+        assert!(!voice.waiting_for_mic(now));
+        assert!(!voice.failed_to_open(now), "fresh opens must not retry");
+        assert!(!voice.enabled);
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn confirmation_is_bound_to_field_value_and_time() {
         let now = Duration::from_secs(1);

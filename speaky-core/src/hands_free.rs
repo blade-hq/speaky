@@ -191,30 +191,23 @@ impl Listener {
         }
         let config = Config::load().map_err(|e| e.to_string())?;
         engines::recognition_engine(&config)?;
+        let a = &config.core.asr;
         let mut detector = Detector::load(false)?;
         let ending = Detector::load(true)?;
-        let a = &config.core.asr;
-        let mut mic = AudioRecorder::new_with_name(
-            a.audio_device,
-            a.audio_device_name.as_deref(),
-            a.audio_gain,
-        )?;
-        let system_input = if a.audio_device.is_none() && a.audio_device_name.is_none() {
-            AudioRecorder::default_input_name()
-        } else {
-            None
-        };
-        mic.listen()?;
-        let name = mic.input_name();
+        let (mic, name) =
+            AudioRecorder::listen(a.audio_device, a.audio_device_name.as_deref(), a.audio_gain)?;
+        let system_input =
+            (a.audio_device.is_none() && a.audio_device_name.is_none()).then(|| name.clone());
         if verify_speaker {
             detector.strict = enable_rescue;
-            detector.verifier = Some(crate::speaker::Verifier::for_device(name.as_deref())?);
+            detector.verifier = Some(crate::speaker::Verifier::for_device(Some(&name))?);
         }
         Ok(Self {
             mic,
             system_input,
             #[cfg(target_os = "macos")]
-            rescue: (verify_speaker && enable_rescue).then(|| rescue::Rescue::for_device(name)),
+            rescue: (verify_speaker && enable_rescue)
+                .then(|| rescue::Rescue::for_device(Some(name))),
             detector,
             ending,
             config,

@@ -152,11 +152,45 @@ impl AreaResampler {
     }
 }
 
+// Manual recordings keep the existing fallback when a saved device disappears.
+// Hands-free capture must never silently switch to an unrelated endpoint.
+fn choose_device<T: Clone>(
+    devices: &[T],
+    index: Option<u32>,
+    name: Option<&str>,
+    standby: bool,
+    label: impl Fn(&T) -> Option<String>,
+    default: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if let Some(name) = name {
+        let found = devices.iter().find(|d| label(d).as_deref() == Some(name));
+        if found.is_some() || standby {
+            return found.cloned();
+        }
+    }
+    if let Some(index) = index {
+        let found = devices.get(index as usize);
+        if found.is_some() || standby {
+            return found.cloned();
+        }
+        warn!("Audio device index {index} is unavailable, trying the default input");
+    }
+    let system = default();
+    if standby {
+        system
+    } else {
+        system.or_else(|| devices.last().cloned())
+    }
+}
+
 /// Audio recorder using cpal for cross-platform support
 pub struct AudioRecorder {
     input: Input,
     capture: Arc<Capture>,
 }
+
+type LevelCallback = Box<dyn Fn(f32) + Send + Sync>;
+type DataCallback = Box<dyn Fn(&[u8]) + Send + Sync>;
 
 // This is the only state shared with the audio callback. It holds no
 // operating-system device or stream handles.
@@ -165,8 +199,8 @@ struct Capture {
     frames: Mutex<Vec<i16>>,
     is_recording: AtomicBool,
     gain: f64,
-    audio_level_callback: Mutex<Option<Box<dyn Fn(f32) + Send + Sync>>>,
-    audio_data_callback: Mutex<Option<Box<dyn Fn(&[u8]) + Send + Sync>>>,
+    audio_level_callback: Mutex<Option<LevelCallback>>,
+    audio_data_callback: Mutex<Option<DataCallback>>,
 }
 
 impl AudioRecorder {
@@ -190,15 +224,24 @@ impl AudioRecorder {
         device_name: Option<&str>,
         gain: f64,
     ) -> Result<Self, String> {
+        Self::configured(device_index, device_name, gain, false)
+    }
+
+    fn configured(
+        device_index: Option<u32>,
+        device_name: Option<&str>,
+        gain: f64,
+        standby: bool,
+    ) -> Result<Self, String> {
         let clamped_gain = gain.clamp(0.1, 5.0);
         let device_name = device_name.map(str::to_owned);
         let input = Input::new(move || {
-            Self::select_device(device_index, device_name.as_deref(), clamped_gain)
+            Self::select_device(device_index, device_name.as_deref(), clamped_gain, standby)
         })?;
         Ok(Self {
             input,
             capture: Arc::new(Capture {
-                standby: AtomicBool::new(false),
+                standby: AtomicBool::new(standby),
                 frames: Mutex::new(Vec::with_capacity(SAMPLE_RATE as usize * 60)),
                 is_recording: AtomicBool::new(false),
                 gain: clamped_gain,
@@ -212,46 +255,35 @@ impl AudioRecorder {
         device_index: Option<u32>,
         device_name: Option<&str>,
         clamped_gain: f64,
+        standby: bool,
     ) -> Endpoint {
         let host = cpal::default_host();
 
-        // Device enumeration can change while a USB microphone is being
-        // reconnected. Keep a valid configured device when possible, but do
-        // not leave the recorder unusable when the saved index is stale.
-        let mut enumerated = host
-            .input_devices()
-            .map(|devices| devices.collect::<Vec<_>>())
-            .unwrap_or_default();
-        let named = device_name.and_then(|name| {
-            enumerated
-                .iter()
-                .find(|device| device.name().ok().as_deref() == Some(name))
-                .cloned()
-        });
-        let device = if named.is_some() {
-            named
-        } else if let Some(index) = device_index {
-            let selected = enumerated.get(index as usize).cloned();
-            if selected.is_none() {
-                warn!(
-                    "Configured audio device index {} is unavailable; falling back to the default input",
-                    index
-                );
-            }
-            selected
-                .or_else(|| host.default_input_device())
-                .or_else(|| enumerated.pop())
+        // On standby only open the selected (or system default) microphone.
+        // During a hotplug, an arbitrary working input could be a virtual
+        // loopback device or have a different voice calibration.
+        let inputs = if standby && device_name.is_none() && device_index.is_none() {
+            Vec::new()
         } else {
-            host.default_input_device().or_else(|| enumerated.pop())
+            host.input_devices()
+                .map(|d| d.collect())
+                .unwrap_or_default()
         };
+        let device = choose_device(
+            &inputs,
+            device_index,
+            device_name,
+            standby,
+            |d| d.name().ok(),
+            || host.default_input_device(),
+        );
 
-        if device.is_none() {
+        if let Some(input) = &device {
+            if let Ok(name) = input.name() {
+                info!("Using audio device: {name} with gain {clamped_gain}");
+            }
+        } else {
             warn!("No audio input device found, recording may not work");
-        } else if let Ok(device_name) = device.as_ref().unwrap().name() {
-            info!(
-                "Using audio device: {} with gain {}",
-                device_name, clamped_gain
-            );
         }
 
         Endpoint {
@@ -377,17 +409,16 @@ impl AudioRecorder {
         capture: Arc<Capture>,
         saved_samples: usize,
     ) -> Result<(), String> {
-        // Prefer the configured/default device, but always keep every current
-        // input device as a fallback. Device indices are not stable across
-        // PipeWire/ALSA restarts or USB reconnects, so restricting an
-        // explicitly configured index to one candidate can permanently make
-        // recording fail after the device list changes.
+        // USB reconnects and audio service restarts can invalidate indices.
+        // A user-initiated recording can try other devices if the first fails.
         let mut candidates = Vec::new();
         if let Some(device) = input.device.take() {
             candidates.push(device);
         }
-        if let Ok(devices) = cpal::default_host().input_devices() {
-            candidates.extend(devices);
+        if !capture.standby.load(Ordering::Relaxed) {
+            if let Ok(devices) = cpal::default_host().input_devices() {
+                candidates.extend(devices);
+            }
         }
 
         // On Linux, PipeWire/ALSA may expose a virtual "default" endpoint
@@ -543,9 +574,17 @@ impl AudioRecorder {
     }
 
     #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
-    pub(crate) fn listen(&mut self) -> Result<(), String> {
-        self.capture.standby.store(true, Ordering::Relaxed);
-        self.start()
+    pub(crate) fn listen(
+        index: Option<u32>,
+        name: Option<&str>,
+        gain: f64,
+    ) -> Result<(Self, String), String> {
+        let mut recorder = Self::configured(index, name, gain, true)?;
+        let actual = recorder
+            .input_name()
+            .ok_or("指定的麦克风不可用，请检查输入设备。")?;
+        recorder.start()?;
+        Ok((recorder, actual))
     }
 
     #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
@@ -767,9 +806,40 @@ impl Drop for AudioRecorder {
     }
 }
 
+// Windows keeps native handles on the audio thread and is Send + Sync
+// without an unsafe implementation. Other backends guard them with Input.
+#[cfg(not(windows))]
+unsafe impl Send for AudioRecorder {}
+#[cfg(not(windows))]
+unsafe impl Sync for AudioRecorder {}
+
 #[cfg(test)]
 mod tests {
     use super::{AreaResampler, AudioRecorder, SAMPLE_RATE};
+
+    #[test]
+    fn standby_never_substitutes_a_different_input() {
+        let select = |index, name, standby, default| {
+            super::choose_device(
+                &["virtual", "usb"],
+                index,
+                name,
+                standby,
+                |label| Some(label.to_string()),
+                || default,
+            )
+        };
+        assert_eq!(
+            select(Some(0), Some("usb"), true, Some("virtual")),
+            Some("usb")
+        );
+        assert_eq!(select(Some(0), Some("gone"), true, Some("virtual")), None);
+        assert_eq!(select(Some(7), None, true, Some("virtual")), None);
+        assert_eq!(select(None, None, true, None), None);
+        assert_eq!(select(None, None, true, Some("system")), Some("system"));
+        assert_eq!(select(Some(7), None, false, Some("system")), Some("system"));
+        assert_eq!(select(None, Some("gone"), false, None), Some("usb"));
+    }
 
     #[test]
     fn resumes_saved_pcm_without_losing_samples() {
@@ -894,10 +964,3 @@ mod tests {
         assert_eq!(chunked_output, whole_output);
     }
 }
-
-// Windows keeps native handles on the audio thread and is Send + Sync
-// without an unsafe implementation. Other backends guard them with Input.
-#[cfg(not(windows))]
-unsafe impl Send for AudioRecorder {}
-#[cfg(not(windows))]
-unsafe impl Sync for AudioRecorder {}
