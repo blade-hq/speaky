@@ -1,6 +1,13 @@
 use super::*;
+#[cfg(target_os = "macos")]
+pub(super) use mac_dictation::locked;
+#[cfg(target_os = "macos")]
 use mac_dictation::Target;
+#[cfg(windows)]
+mod windows;
 use speaky_core::hands_free::{Action, Listener, Signal, Turn};
+#[cfg(windows)]
+pub(super) use windows::locked;
 
 #[derive(Default)]
 pub(super) struct Voice {
@@ -10,7 +17,10 @@ pub(super) struct Voice {
     listener: Option<Listener>,
     opening: bool,
     generation: u64,
+    #[cfg(target_os = "macos")]
     pending: Option<(Target, String, Instant)>,
+    #[cfg(windows)]
+    target: Option<Result<dictation_target::DictationTarget, String>>,
     finishing: bool,
     last_check: Option<Instant>,
     checking_input: bool,
@@ -20,7 +30,14 @@ impl Voice {
     pub(super) fn pause(&mut self) {
         self.generation += 1;
         self.listener = None;
-        self.pending = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.pending = None;
+        }
+        #[cfg(windows)]
+        {
+            self.target = None;
+        }
     }
 }
 
@@ -71,9 +88,16 @@ impl Speaky {
 
     pub(super) fn voice_controls(&self, cx: &mut Context<Self>) -> Div {
         let on = self.voice.enabled;
+        #[cfg(target_os = "macos")]
+        let (confirm, can_separate) = (
+            self.voice.pending.is_some(),
+            speaky_core::separation::accelerated(),
+        );
+        #[cfg(windows)]
+        let (confirm, can_separate) = (false, false);
         let state = if !on {
             "说「卡巴斯基」开始，再说一次结束"
-        } else if self.voice.pending.is_some() {
+        } else if confirm {
             "等待「确认提交」 · 20 秒内有效"
         } else if matches!(
             self.recording.as_ref().map(|r| &r.destination),
@@ -98,37 +122,34 @@ impl Speaky {
         home_command("免手听写", state, if on { ACCENT } else { MUTED })
             .border_t_1()
             .border_color(rgb(BORDER))
-            .when(
-                !self.voice.speaker_bypass && speaky_core::separation::accelerated(),
-                |row| {
-                    let busy = self.recording.is_some() || self.transcribing;
-                    row.child(
-                        button(
-                            if self.voice.rescue {
-                                "抗干扰开"
-                            } else {
-                                "抗干扰关"
-                            },
-                            self.voice.rescue,
-                        )
-                        .id("rescue-wake")
-                        .when(busy, |b| b.opacity(0.5).cursor_default())
-                        .when(!busy, |b| {
-                            b.on_click(cx.listener(|view, _, _, cx| {
-                                view.voice.pause();
-                                view.voice.rescue = !view.voice.rescue;
-                                view.status = if view.voice.rescue {
-                                    "多人说话时按需调用 GPU 核对起停词，耗电会增加。听写仍使用原声。"
-                                } else {
-                                    "已关闭抗干扰唤醒。"
-                                }
-                                .into();
-                                cx.notify();
-                            }))
-                        }),
+            .when(!self.voice.speaker_bypass && can_separate, |row| {
+                let busy = self.recording.is_some() || self.transcribing;
+                row.child(
+                    button(
+                        if self.voice.rescue {
+                            "抗干扰开"
+                        } else {
+                            "抗干扰关"
+                        },
+                        self.voice.rescue,
                     )
-                },
-            )
+                    .id("rescue-wake")
+                    .when(busy, |b| b.opacity(0.5).cursor_default())
+                    .when(!busy, |b| {
+                        b.on_click(cx.listener(|view, _, _, cx| {
+                            view.voice.pause();
+                            view.voice.rescue = !view.voice.rescue;
+                            view.status = if view.voice.rescue {
+                                "多人说话时按需调用 GPU 核对起停词，耗电会增加。听写仍使用原声。"
+                            } else {
+                                "已关闭抗干扰唤醒。"
+                            }
+                            .into();
+                            cx.notify();
+                        }))
+                    }),
+                )
+            })
             .when(speaky_core::speaker::enrolled(), |row| {
                 let busy = self.recording.is_some() || self.transcribing;
                 row.child(
@@ -188,7 +209,7 @@ impl Speaky {
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
         {
             self.voice.last_check = Some(Instant::now());
-            if mac_dictation::locked() {
+            if locked() {
                 self.voice.pause();
                 self.voice.enabled = false;
                 if matches!(
@@ -210,6 +231,7 @@ impl Speaky {
                 self.voice.listener = None;
             }
         }
+        #[cfg(target_os = "macos")]
         if self
             .voice
             .pending
@@ -229,10 +251,7 @@ impl Speaky {
                 return;
             };
             match turn.tick(&recording.recorder) {
-                Ok(Signal::Cancel) => {
-                    self.voice.pending = None;
-                    self.cancel_recording(cx)
-                }
+                Ok(Signal::Cancel) => self.cancel_recording(cx),
                 Ok(Signal::Stop) => self.stop_recording(cx),
                 Ok(Signal::Continue) => {
                     if turn.live() {
@@ -274,9 +293,16 @@ impl Speaky {
                 cx.notify();
             }
             if let Some(prefix) = prefix {
+                #[cfg(target_os = "macos")]
                 if matches!(Target::capture(),Err(e) if e==mac_dictation::SECURE) {
                     self.voice.pending = None;
                     self.status = mac_dictation::SECURE.into();
+                    cx.notify();
+                    return;
+                }
+                #[cfg(windows)]
+                if locked() || dictation_target::password_focused() {
+                    self.status = "锁屏或密码输入框已阻止语音操作。".into();
                     cx.notify();
                     return;
                 }
@@ -287,8 +313,11 @@ impl Speaky {
                     .take()
                     .unwrap()
                     .begin(draft.clone(), &prefix);
-                self.mac_delivery = None;
-                self.mac_delivery_generation = uuid::Uuid::new_v4();
+                #[cfg(target_os = "macos")]
+                {
+                    self.mac_delivery = None;
+                    self.mac_delivery_generation = uuid::Uuid::new_v4();
+                }
                 self.recording = Some(Recording {
                     recorder,
                     draft,
@@ -298,6 +327,8 @@ impl Speaky {
                     preview: LivePreview::default(),
                     generation: uuid::Uuid::new_v4(),
                     escape_down: hotkey::escape_pressed(),
+                    #[cfg(windows)]
+                    delivery_issue: None,
                 });
                 self.status.clear();
                 self.show_recording_overlay(cx);
@@ -330,6 +361,7 @@ impl Speaky {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn complete_voice(&mut self, turn: Turn, draft: PathBuf, cx: &mut Context<Self>) {
         let target = self.mac_delivery.take();
         let generation = self.voice.generation;
@@ -417,11 +449,12 @@ impl Speaky {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn still_valid(expected: &str, current: Result<String, String>, elapsed: Duration) -> bool {
     elapsed <= Duration::from_secs(20) && current.as_deref() == Ok(expected)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     #[test]

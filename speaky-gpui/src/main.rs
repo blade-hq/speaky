@@ -9,7 +9,7 @@ mod correction_ui;
 mod diagnostics;
 #[cfg(windows)]
 mod floating_control;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
 mod hands_free;
 mod header_wave;
 #[cfg(windows)]
@@ -41,7 +41,7 @@ use gpui::{
 };
 use icons::Icon;
 use onboarding::{Anchor, Step};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
 use speaky_core::speaker::RecordingTask;
 use speaky_core::{
     audio, config, drafts, engines, history, hotkey, model_packs, pipeline, playback, polish,
@@ -101,7 +101,7 @@ struct Recording {
 
 impl Recording {
     fn caption(&self) -> Option<&str> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
         if let RecordingDestination::Profile(task, _, _) = self.destination {
             return Some(match task {
                 RecordingTask::Test => "声纹测试 · 8 秒后自动结束",
@@ -125,9 +125,9 @@ enum RecordingDestination {
     External(Option<dictation_target::DictationTarget>),
     #[cfg(target_os = "macos")]
     MacExternal,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
     Voice(Box<speaky_core::hands_free::Turn>),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
     Profile(RecordingTask, Option<String>, Instant),
 }
 
@@ -136,7 +136,7 @@ enum RecordingStart {
     Button,
     Desktop,
     Resume,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
     Profile(RecordingTask),
 }
 
@@ -148,7 +148,7 @@ struct PendingSave {
 }
 
 struct Speaky {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
     voice: hands_free::Voice,
     #[cfg(target_os = "macos")]
     separating: bool,
@@ -210,7 +210,7 @@ impl Speaky {
         let organizer = config.unwrap_or_default().llm;
         let archive = drafts::list();
         Self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
             voice: Default::default(),
             #[cfg(target_os = "macos")]
             separating: false,
@@ -284,7 +284,7 @@ impl Speaky {
     }
 
     fn cancel_recording(&mut self, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
         {
             self.voice.pause();
         }
@@ -348,6 +348,10 @@ impl Speaky {
         {
             self.mac_delivery = Some(mac_dictation::Target::capture());
         }
+        #[cfg(all(windows, feature = "windows-hands-free"))]
+        let cancelled = cancelled
+            || (matches!(recording.destination, RecordingDestination::Voice(_))
+                && !self.voice.capture_stop());
         if cancelled {
             recording.destination = RecordingDestination::Archive;
             self.finalizing_preview.clear();
@@ -367,7 +371,7 @@ impl Speaky {
             let transcribe_after_save = !cancelled
                 && (recording.preview_enabled
                     || !matches!(recording.destination, RecordingDestination::Archive));
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
             let transcribe_after_save = transcribe_after_save
                 && !matches!(recording.destination, RecordingDestination::Profile(..));
             if recording.preview_enabled && !cancelled {
@@ -400,7 +404,7 @@ impl Speaky {
                 } else {
                     String::new()
                 };
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
                 if let RecordingDestination::Profile(task, device, _) = pending.destination {
                     if !silent {
                         self.process_profile(task, device, pending.audio, cx);
@@ -439,7 +443,7 @@ impl Speaky {
         {
             self.mac_delivery_generation = uuid::Uuid::new_v4();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
         self.voice.pause();
         self.model_picker.close();
         // Capture the editor for live previews while the microphone opens.
@@ -497,7 +501,10 @@ impl Speaky {
                         view.stop_playback();
                         view.finalizing_preview.clear();
                         view.transcript_scroll.set_offset(point(px(0.), px(0.)));
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(
+                            target_os = "macos",
+                            all(windows, feature = "windows-hands-free")
+                        ))]
                         let (destination, preview_enabled) = match source {
                             RecordingStart::Profile(task) => (
                                 RecordingDestination::Profile(
@@ -509,7 +516,10 @@ impl Speaky {
                             ),
                             _ => (destination, true),
                         };
-                        #[cfg(not(target_os = "macos"))]
+                        #[cfg(not(any(
+                            target_os = "macos",
+                            all(windows, feature = "windows-hands-free")
+                        )))]
                         let preview_enabled = true;
                         view.recording = Some(Recording {
                             recorder,
@@ -715,6 +725,8 @@ impl Speaky {
         {
             let issue = match &recording.destination {
                 RecordingDestination::Archive => None,
+                #[cfg(feature = "windows-hands-free")]
+                RecordingDestination::Voice(_) | RecordingDestination::Profile(..) => None,
                 RecordingDestination::External(None) => {
                     Some("开始时未找到输入框。结束后会尝试写入当前输入框。".into())
                 }
@@ -725,7 +737,7 @@ impl Speaky {
                 cx.notify();
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
         if matches!(&recording.destination,RecordingDestination::Voice(turn) if turn.live()) {
             return;
         }
@@ -903,11 +915,11 @@ impl Speaky {
         {
             return;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
         if matches!(destination, RecordingDestination::Profile(..)) {
             return;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
         if let RecordingDestination::Voice(turn) = destination {
             self.complete_voice(*turn, draft, cx);
             return;
@@ -1411,7 +1423,7 @@ impl Speaky {
                             )),
                     ),
             );
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
         let controls = controls.child(self.voice_controls(cx));
         #[cfg(target_os = "macos")]
         let controls = controls.when(!self.mac_dictation_access, |controls| {
@@ -2365,7 +2377,10 @@ fn main() {
                                             cx.notify();
                                         }
                                     }
-                                    #[cfg(target_os = "macos")]
+                                    #[cfg(any(
+                                        target_os = "macos",
+                                        all(windows, feature = "windows-hands-free")
+                                    ))]
                                     view.refresh_default_input(cx);
                                     view.checkpoint(cx);
                                 })
@@ -2381,9 +2396,15 @@ fn main() {
                             if entity
                                 .update(cx, |view, cx| {
                                     view.poll_preview(cx);
-                                    #[cfg(target_os = "macos")]
+                                    #[cfg(any(
+                                        target_os = "macos",
+                                        all(windows, feature = "windows-hands-free")
+                                    ))]
                                     view.poll_profile(cx);
-                                    #[cfg(target_os = "macos")]
+                                    #[cfg(any(
+                                        target_os = "macos",
+                                        all(windows, feature = "windows-hands-free")
+                                    ))]
                                     view.poll_voice(cx);
                                     if view.diagnostics.checking {
                                         cx.notify();

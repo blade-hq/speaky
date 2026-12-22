@@ -19,10 +19,10 @@ pub mod session;
 pub mod terms;
 pub mod wave;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
 pub mod hands_free;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
 pub mod speaker;
 
 #[cfg(target_os = "macos")]

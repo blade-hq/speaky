@@ -3,6 +3,9 @@ name = "speaky-gpui"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+windows-hands-free = ["speaky-core/windows-hands-free", "windows-sys/Win32_System_RemoteDesktop"]
+
 [dependencies]
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
 speaky-core = { path = "../speaky-core", features = ["local-packs"] }

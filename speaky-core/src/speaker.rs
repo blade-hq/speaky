@@ -25,7 +25,7 @@ pub fn forget() -> Result<(), String> {
     std::fs::remove_file(profile_path()).map_err(|e| e.to_string())
 }
 fn model() -> Result<SpeakerEmbeddingExtractor, String> {
-    let path = Config::config_dir().join("speaker/campplus.onnx");
+    let path = Config::voice_model("speaker/campplus.onnx");
     if !path.is_file() {
         return Err("缺少本地声纹模型，请重新运行声纹登记脚本。".into());
     }
@@ -70,7 +70,7 @@ fn average(rows: &[Vec<f32>]) -> Option<Vec<f32>> {
     normalize(sum)
 }
 pub fn available() -> bool {
-    Config::config_dir().join("speaker/campplus.onnx").is_file()
+    Config::voice_model("speaker/campplus.onnx").is_file()
 }
 
 // Estimate the floor of each clip from its quietest 10%. Fixed amplitude
@@ -143,6 +143,7 @@ impl Verifier {
             .drain(..(self.samples.len() + tail.len()).saturating_sub(WINDOW));
         self.samples.extend(tail);
     }
+    #[cfg(target_os = "macos")]
     pub(crate) fn similarity(&self, pcm: &[i16]) -> Option<f32> {
         let tail = &pcm[pcm.len().saturating_sub(WINDOW)..];
         embed(&self.extractor, tail).map(|v| dot(&v, &self.reference))

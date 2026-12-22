@@ -18,7 +18,10 @@ sample 10 '卡巴斯基，先别发送，取消卡巴斯基'
 sample 13 '卡巴斯基，明天上午开会，卡巴斯基'
 sample 14 '卡巴斯基打开浏览器卡巴斯基'
 cargo test --locked -p speaky-core hands_free::tests::replay -- --ignored
-if [ "${1:-}" = --cloud ]; then
+if [ "${1:-}" = --whisper ]; then
+  export SPEAKY_PACKS_DIR="${SPEAKY_PACKS_DIR:-$profile/packs}"
+  cargo test --locked -p speaky-core --features local-packs hands_free::tests::local_pack_replay -- --ignored --nocapture
+elif [ "${1:-}" = --cloud ]; then
   ln -s "$profile/config.yaml" "$tmp/config.yaml"
   sample 11 '卡巴斯基，控制提交，完毕卡巴斯基'
   sample 12 '卡巴斯基，确认提交，完毕卡巴斯基'

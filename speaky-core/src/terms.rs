@@ -175,7 +175,7 @@ fn correct(text: &str, rules: &[Rule<'_>]) -> String {
     result
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
 pub(crate) fn correct_dictation(text: &str) -> String {
     let source = load().unwrap_or_default();
     correct(text, &parse(&source).unwrap_or_default())

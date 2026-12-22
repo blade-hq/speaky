@@ -27,7 +27,7 @@ pub fn open_recording(
     ))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
 pub(crate) fn from_listener(
     recorder: crate::audio::AudioRecorder,
     path: std::path::PathBuf,

@@ -510,6 +510,25 @@ impl Config {
         directory
     }
 
+    /// Only public model assets may be read from a portable installation.
+    /// Enrollment, microphone profiles and history stay in the user config.
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+    pub(crate) fn voice_model(relative: &str) -> PathBuf {
+        let local = Self::config_dir().join(relative);
+        #[cfg(windows)]
+        if !local.exists() {
+            if let Some(path) = std::env::current_exe()
+                .ok()
+                .and_then(|exe| Some(exe.parent()?.join("voice-models").join(relative)))
+            {
+                if path.exists() {
+                    return path;
+                }
+            }
+        }
+        local
+    }
+
     /// Get the config file path
     pub fn config_path() -> PathBuf {
         Self::config_dir().join("config.yaml")

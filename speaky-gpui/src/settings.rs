@@ -1,4 +1,4 @@
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
 mod profile;
 use super::{
     audio::AudioRecorder, button, config::Config, drafts, hotkey, onboarding::Anchor, page_heading,
@@ -60,7 +60,7 @@ enum ServiceCheck {
 
 #[derive(Default)]
 pub struct SettingsPage {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
     profile: profile::Profile,
     config: Option<Config>,
     devices: Vec<(u32, String)>,
@@ -573,7 +573,7 @@ impl Speaky {
                 self.organizer_enabled = config.llm.enabled;
                 self.organizer_learning = config.llm.learns_preferences();
                 self.settings.config = Some(config);
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
                 self.select_profile_device(AudioRecorder::default_input_name());
             }
             Err(_) => {
@@ -1206,7 +1206,7 @@ impl Speaky {
             ],
         );
         let body = body.child(capture).child(self.input_status(cx));
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
         let body = body.child(self.profile_section(busy, cx));
         body.child(recognition)
             .child(self.organizer_section(config, busy, cx))

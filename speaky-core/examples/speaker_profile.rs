@@ -1,4 +1,4 @@
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
 fn main() -> Result<(), String> {
     use speaky_core::speaker;
     use std::io::Read;
@@ -52,7 +52,7 @@ fn main() -> Result<(), String> {
         _ => Err("expected devices, enroll, calibrate, check, reset or forget".into()),
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(windows, feature = "windows-hands-free"))))]
 fn main() {
     eprintln!("This build does not include speaker verification.");
     std::process::exit(2);

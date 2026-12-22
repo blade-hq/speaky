@@ -72,7 +72,7 @@ impl Speaky {
             return;
         };
         let seconds = recording.recorder.sample_count() / 16000;
-        if crate::mac_dictation::locked() || start.elapsed().as_secs() > task.seconds() as u64 + 3 {
+        if crate::hands_free::locked() || start.elapsed().as_secs() > task.seconds() as u64 + 3 {
             self.cancel_recording(cx);
             self.settings.profile.note =
                 Some("锁屏或录音中断。未修改声纹，已收录的音频保留在历史中。".into());

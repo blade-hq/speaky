@@ -25,6 +25,7 @@ impl gpui::Render for Notice {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn show(cx: &mut App) -> Result<(), String> {
     notify(cx, MESSAGE)
 }

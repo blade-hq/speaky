@@ -500,25 +500,25 @@ impl AudioRecorder {
         self.create_wav(&frames)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
     pub(crate) fn listen(&mut self) -> Result<(), String> {
         self.standby.store(true, Ordering::Relaxed);
         self.start()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
     pub(crate) fn pending_audio(&self) -> Vec<i16> {
         self.frames.lock().drain(..).collect()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
     pub(crate) fn promote(&self, prefix: &[i16]) {
         let mut buffer = self.frames.lock();
         buffer.splice(..0, prefix.iter().copied());
         self.standby.store(false, Ordering::Relaxed);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
     pub fn since(&self, cursor: usize) -> Vec<i16> {
         self.frames
             .lock()
@@ -527,7 +527,10 @@ impl AudioRecorder {
             .to_vec()
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(
+        test,
+        any(target_os = "macos", all(windows, feature = "windows-hands-free"))
+    ))]
     pub(crate) fn simulate_input(&self, samples: &[i16]) {
         self.frames.lock().extend_from_slice(samples);
     }

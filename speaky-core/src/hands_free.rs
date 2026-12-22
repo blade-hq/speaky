@@ -12,8 +12,23 @@ use std::{
     sync::{Arc, Mutex},
 };
 const WAKE: &str = "卡巴斯基";
+// Match only complete boundary words. Offline Chinese models may emit a
+// traditional character or a homophone even after acoustic detection.
+const WAKE_FORMS: &[&str] = &[
+    WAKE,
+    "卡巴司机",
+    "卡拉斯基",
+    "卡拉司机",
+    "卡巴斯机",
+    "卡拉斯机",
+    "卡巴斯機",
+    "卡拉斯機",
+    "卡巴司機",
+    "卡拉司機",
+];
 const RATE: usize = 16000;
 
+#[cfg(target_os = "macos")]
 mod rescue;
 
 struct Detector {
@@ -27,7 +42,7 @@ struct Detector {
 }
 impl Detector {
     fn load(ending: bool) -> Result<Self, String> {
-        let dir = Config::config_dir().join("wake");
+        let dir = Config::voice_model("wake");
         let upgraded = dir.join("zh-en-3M");
         let dir = if upgraded.join("tokens.txt").is_file() {
             upgraded
@@ -39,7 +54,12 @@ impl Detector {
         let file = |name: &str| {
             let path = dir.join(name);
             if !path.is_file() {
-                return Err("缺少唤醒模型，请运行 scripts/install-wake-model.sh".to_string());
+                return Err(if cfg!(windows) {
+                    "缺少唤醒模型，请运行 scripts/install-voice.ps1"
+                } else {
+                    "缺少唤醒模型，请运行 scripts/install-wake-model.sh"
+                }
+                .to_string());
             }
             Ok(Some(path.to_string_lossy().into_owned()))
         };
@@ -114,6 +134,7 @@ impl Detector {
 }
 
 pub struct Listener {
+    #[cfg(target_os = "macos")]
     rescue: Option<rescue::Rescue>,
     mic: AudioRecorder,
     system_input: Option<String>,
@@ -124,6 +145,10 @@ pub struct Listener {
 }
 impl Listener {
     pub fn open(verify_speaker: bool, enable_rescue: bool) -> Result<Self, String> {
+        #[cfg(windows)]
+        if enable_rescue {
+            return Err("此版本不支持 GPU 人声分离。".into());
+        }
         let config = Config::load().map_err(|e| e.to_string())?;
         engines::recognition_engine(&config)?;
         let mut detector = Detector::load(false)?;
@@ -148,6 +173,7 @@ impl Listener {
         Ok(Self {
             mic,
             system_input,
+            #[cfg(target_os = "macos")]
             rescue: (verify_speaker && enable_rescue).then(|| rescue::Rescue::for_device(name)),
             detector,
             ending,
@@ -168,6 +194,9 @@ impl Listener {
             .is_some_and(|v| v.calibrated)
     }
     pub fn rescue_status(&self) -> Option<&'static str> {
+        #[cfg(windows)]
+        return None;
+        #[cfg(target_os = "macos")]
         self.rescue.as_ref().map(|r| {
             if r.failed {
                 "分离失败，普通唤醒可用"
@@ -187,10 +216,13 @@ impl Listener {
             return None;
         }
         self.last_input = std::time::Instant::now();
-        self.detector
+        let direct = self
+            .detector
             .feed(&pcm)
-            .and_then(|(word, prefix)| (word == WAKE).then_some(prefix))
-            .or_else(|| self.rescue.as_mut()?.feed(&pcm))
+            .and_then(|(word, prefix)| (word == WAKE).then_some(prefix));
+        #[cfg(target_os = "macos")]
+        let direct = direct.or_else(|| self.rescue.as_mut()?.feed(&pcm));
+        direct
     }
     pub fn begin(mut self, path: PathBuf, prefix: &[i16]) -> (session::DurableRecorder, Turn) {
         if let Some(mut v) = self.detector.verifier.take() {
@@ -198,7 +230,10 @@ impl Listener {
             self.ending.verifier = Some(v);
         }
         self.mic.promote(prefix);
-        let mut turn = Turn::new(self.ending, self.config, prefix.len());
+        let turn = Turn::new(self.ending, self.config, prefix.len());
+        #[cfg(target_os = "macos")]
+        let mut turn = turn;
+        #[cfg(target_os = "macos")]
         turn.attach_rescue(self.rescue);
         (session::from_listener(self.mic, path), turn)
     }
@@ -220,14 +255,14 @@ fn trim(s: &str) -> &str {
 }
 fn parse(source: &str, spoken_stop: bool) -> Result<Action, String> {
     let mut body = trim(source);
-    for wake in [WAKE, "卡巴司机", "卡拉斯基", "卡拉司机"] {
+    for &wake in WAKE_FORMS {
         if let Some(rest) = body.strip_prefix(wake) {
             body = trim(rest);
             break;
         }
     }
     let mut ended = false;
-    for wake in [WAKE, "卡巴司机", "卡拉斯基", "卡拉司机"] {
+    for &wake in WAKE_FORMS {
         if let Some(before) = body.strip_suffix(wake) {
             let before = trim(before);
             if before.ends_with("取消") {
@@ -235,7 +270,9 @@ fn parse(source: &str, spoken_stop: bool) -> Result<Action, String> {
             }
             let content = before
                 .strip_suffix("完毕")
+                .or_else(|| before.strip_suffix("完畢"))
                 .or_else(|| before.strip_suffix("说完了"))
+                .or_else(|| before.strip_suffix("說完了"))
                 .unwrap_or(before);
             body = content
                 .trim()
@@ -270,6 +307,7 @@ pub enum Signal {
     Cancel,
 }
 pub struct Turn {
+    #[cfg(target_os = "macos")]
     rescue: Option<rescue::Rescue>,
     pending_end: Option<std::time::Instant>,
     detector: Detector,
@@ -299,6 +337,7 @@ impl Turn {
                 .start_realtime(Box::new(move |s| *partial.lock().unwrap() = s.to_owned()))
         });
         Self {
+            #[cfg(target_os = "macos")]
             rescue: None,
             pending_end: None,
             detector,
@@ -314,6 +353,7 @@ impl Turn {
             last_input: std::time::Instant::now(),
         }
     }
+    #[cfg(target_os = "macos")]
     fn attach_rescue(&mut self, mut rescue: Option<rescue::Rescue>) {
         if let Some(worker) = &mut rescue {
             worker.reset(true);
@@ -366,6 +406,7 @@ impl Turn {
     // streaming indefinitely. Cancel is always available to any speaker.
     fn request_stop(&mut self) -> Signal {
         if !self.detector.verified() {
+            #[cfg(target_os = "macos")]
             if self.rescue.as_ref().is_some_and(|r| r.ready && !r.failed) {
                 self.pending_end.get_or_insert_with(std::time::Instant::now);
                 return Signal::Continue;
@@ -394,6 +435,7 @@ impl Turn {
             }
             self.heard |= self.voiced >= RATE / 12;
         }
+        #[cfg(target_os = "macos")]
         let separated = self.rescue.as_mut().is_some_and(|r| r.feed(pcm).is_some());
         if self
             .pending_end
@@ -405,6 +447,7 @@ impl Turn {
         if hit.as_ref().is_some_and(|(word, _)| word == "取消卡巴斯基") {
             return Signal::Cancel;
         }
+        #[cfg(target_os = "macos")]
         if separated {
             self.spoken_stop = true;
             return Signal::Stop;
@@ -457,6 +500,7 @@ mod tests {
     use super::*;
     #[test]
     #[ignore = "requires local MLX, speaker profile and symmetric start/stop PCM clips"]
+    #[cfg(target_os = "macos")]
     fn mixed_turns() {
         let dir = std::env::var("SPEAKY_MIXED_TURNS").unwrap();
         let mut r = rescue::Rescue::new();
@@ -531,6 +575,28 @@ mod tests {
             "控制提交，卡巴斯基，等一下",
         ] {
             assert!(parse(invalid, true).is_err());
+        }
+    }
+    #[test]
+    fn offline_variants_only_match_full_boundary_phrases() {
+        for &surface in WAKE_FORMS {
+            let sample = format!("{surface}，卡巴斯基的名字怎么写，{surface}。");
+            assert_eq!(
+                parse(&sample, true),
+                Ok(Action::Text("卡巴斯基的名字怎么写".into()))
+            );
+        }
+        assert_eq!(
+            parse("打開瀏覽器，說完了卡巴斯機。", true),
+            Ok(Action::Text("打開瀏覽器".into()))
+        );
+        for input in [
+            "测试卡巴斯",
+            "测试卡巴世界",
+            "测试卡巴斯機完了",
+            "卡巴斯機，完畢卡巴斯機",
+        ] {
+            assert!(parse(input, true).is_err());
         }
     }
     #[test]
@@ -712,6 +778,53 @@ mod tests {
             candidates += 1;
         }
         assert!(candidates >= 8);
+    }
+
+    #[cfg(feature = "local-packs")]
+    #[test]
+    #[ignore = "requires synthetic wake fixtures, a local Whisper Base pack and an isolated directory"]
+    fn local_pack_replay() {
+        let samples = PathBuf::from(std::env::var_os("SPEAKY_SAMPLES").unwrap());
+        assert_eq!(Config::config_dir(), samples);
+        assert!(!samples.join("config.yaml").exists());
+        let mut config = Config::default();
+        config.engine.current = "local".into();
+        config.engine.local_pack = Some("whisper-base-managed".into());
+        config.core.asr.language = "zh".into();
+        config.llm.enabled = false;
+        for i in [13, 14] {
+            let data = std::fs::read(samples.join(format!("0-170-{i}.pcm"))).unwrap();
+            let mut audio: Vec<_> = data
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            audio.extend([0; 2 * RATE]);
+            let mut chunks = audio.chunks(1040);
+            let mut wake = Detector::load(false).unwrap();
+            let (word, prefix) = chunks.by_ref().find_map(|c| wake.feed(c)).unwrap();
+            assert_eq!(word, WAKE);
+            let recorder = AudioRecorder::new(None, 1.).unwrap();
+            recorder.promote(&prefix);
+            let mut turn = Turn::new(Detector::load(true).unwrap(), config.clone(), prefix.len());
+            assert!(!turn.live());
+            let result = chunks.find_map(|chunk| {
+                recorder.simulate_input(chunk);
+                let signal = turn.tick(&recorder).unwrap();
+                (signal != Signal::Continue).then_some(signal)
+            });
+            assert_eq!(result, Some(Signal::Stop));
+            let path = crate::drafts::new_path();
+            crate::drafts::save(&path, &recorder.wav_snapshot()).unwrap();
+            let (action, _) = turn.finish(&path).unwrap();
+            let Action::Text(text) = action else {
+                panic!("expected dictation")
+            };
+            assert!(!text.is_empty());
+            assert!(!WAKE_FORMS.iter().any(|word| text.contains(word)));
+            assert!(path.is_file());
+            println!("Local synthetic sample {i}: {text}");
+        }
+        crate::model_packs::release().unwrap();
     }
 
     #[test]
