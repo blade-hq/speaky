@@ -20,18 +20,33 @@ function Get-CheckedModel([string]$Category, [string]$FileName, [string]$Sha256)
     if ($OfflineSource) {
         Copy-Item -LiteralPath (Join-Path $OfflineSource $FileName) -Destination $path
     } else {
-        Invoke-WebRequest -UseBasicParsing -Uri "$repo/$Category/$FileName" -OutFile $path
+        Write-Host "Downloading $FileName"
+        $url = "$repo/$Category/$FileName"
+        $curl = Get-Command curl -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($curl) {
+            & $curl.Source --fail --silent --show-error --location --connect-timeout 15 --max-time 80 --retry 1 --output $path $url
+            if ($LASTEXITCODE) { throw "Unable to download $FileName" }
+        } else {
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $path -TimeoutSec 120
+        }
     }
     if ((Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash -ne $Sha256) {
         throw "Model checksum mismatch: $FileName"
     }
+    Write-Host "Verified $FileName"
     return $path
 }
 try {
     $archive = Get-CheckedModel 'kws-models' "$pack.tar.bz2" '68447f4fbc67e70eee3a93961f36e81e98f47aef73ce7e7ca00885c6cd3616a6'
     $speaker = Get-CheckedModel 'speaker-recongition-models' $voice 'e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25'
-    & tar -xjf $archive -C $work
-    if ($LASTEXITCODE -ne 0) { throw 'Unable to unpack the keyword spotter' }
+    Write-Host 'Extracting the keyword spotter'
+    # A drive letter in an archive argument can be taken as a remote host by GNU tar.
+    Push-Location -LiteralPath $work
+    try {
+        & tar -xjf (Split-Path -Leaf $archive)
+        if ($LASTEXITCODE -ne 0) { throw 'Unable to unpack the keyword spotter' }
+    } finally { Pop-Location }
     $source = Join-Path $work $pack
     $kws = Join-Path $Destination 'wake/zh-en-3M'
     $profile = Join-Path $Destination 'speaker'

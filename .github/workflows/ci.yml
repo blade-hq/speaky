@@ -56,7 +56,17 @@ jobs:
         run: |
           "$PWD\target\release" >> $env:GITHUB_PATH
           "SPEAKY_CONFIG_DIR=$env:RUNNER_TEMP\speaky-test-user" >> $env:GITHUB_ENV
-          cargo test --release --locked -p speaky-core --features windows-hands-free,local-packs --lib --no-run
+          $events = cargo test --release --locked -p speaky-core --features windows-hands-free,local-packs --lib --no-run --message-format=json-render-diagnostics
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Different Cargo versions put test binaries in different directories.
+          $binary = @($events | ConvertFrom-Json | Where-Object {
+              $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'speaky_core' -and $_.profile.test -and $_.executable
+          } | ForEach-Object { $_.executable })
+          if ($binary.Count -ne 1 -or !(Test-Path -LiteralPath $binary[0] -PathType Leaf)) {
+              throw 'Expected one speaky-core test executable'
+          }
+          $models = Join-Path (Split-Path -Parent $binary[0]) 'voice-models'
+          "VOICE_TEST_MODELS=$models" >> $env:GITHUB_ENV
       - name: Run Windows core tests
         timeout-minutes: 6
         shell: pwsh
@@ -65,10 +75,8 @@ jobs:
         timeout-minutes: 6
         shell: pwsh
         run: |
-          # Cargo runs the tests from deps. Place the portable models beside
-          # the test binary, separate from the empty user profile.
-          $models = Join-Path $PWD 'target/release/deps/voice-models'
-          ./scripts/install-voice.ps1 -Destination $models
+          # Place models beside the test binary, separate from the empty user profile.
+          ./scripts/install-voice.ps1 -Destination $env:VOICE_TEST_MODELS
       - name: Run offline keyword and speaker inference
         timeout-minutes: 3
         shell: pwsh
@@ -77,7 +85,7 @@ jobs:
         timeout-minutes: 3
         shell: pwsh
         run: |
-          $models = Join-Path $PWD 'target/release/deps/voice-models'
+          $models = $env:VOICE_TEST_MODELS
           Set-Content -LiteralPath "$models/speaker/campplus-v1.json" -Value 'test-private-file'
           $zip = Join-Path $env:RUNNER_TEMP 'windows-smoke.zip'
           ./scripts/package-windows.ps1 -Executable target/release/speaky-gpui.exe -VoiceModels $models -Output $zip
