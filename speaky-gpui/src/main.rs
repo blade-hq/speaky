@@ -136,6 +136,8 @@ struct PendingSave {
 struct Speaky {
     #[cfg(target_os = "macos")]
     voice: hands_free::Voice,
+    #[cfg(target_os = "macos")]
+    separating: bool,
     recording: Option<Recording>,
     starting: bool,
     stop_after_start: Option<bool>,
@@ -196,6 +198,8 @@ impl Speaky {
         Self {
             #[cfg(target_os = "macos")]
             voice: Default::default(),
+            #[cfg(target_os = "macos")]
+            separating: false,
             recording: None,
             starting: false,
             stop_after_start: None,
@@ -964,6 +968,29 @@ impl Speaky {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn extract_speaker(&mut self, draft: PathBuf, cx: &mut Context<Self>) {
+        if self.separating || self.recording.is_some() || self.transcribing {
+            return;
+        }
+        self.separating = true;
+        let task = cx.background_spawn(async move { speaky_core::separation::extract(&draft) });
+        cx.spawn(async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update(cx, |view, cx| {
+                view.separating = false;
+                view.archive = drafts::list();
+                view.status = match result {
+                    Ok(_) => "已生成声纹副本。请先试听，确认后再转写。".into(),
+                    Err(error) => error,
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn compare_recording(&mut self, draft: PathBuf, cx: &mut Context<Self>) {
         if self.recording.is_some()
             || self.transcribing
@@ -1589,6 +1616,13 @@ impl Speaky {
 
     fn history_page(&self, cx: &mut Context<Self>) -> Div {
         let older_text = history::standalone(&self.archive);
+        #[cfg(target_os = "macos")]
+        let can_extract = !self.separating && self.recording.is_none() && !self.transcribing
+            && speaky_core::separation::available();
+        #[cfg(target_os = "macos")]
+        let notice = self.separating.then(|| settings::detail("正在本机分离人声，完成后将新增一条声纹副本…"));
+        #[cfg(not(target_os = "macos"))]
+        let notice: Option<Div> = None;
         div()
             .flex()
             .flex_col()
@@ -1605,6 +1639,7 @@ impl Speaky {
                     .child(self.model_picker_button(cx)),
             )
             .children(self.model_picker_panel(cx))
+            .children(notice)
             .when(self.transcribing, |body| {
                 body.child(div().text_color(rgb(MUTED)).child("正在转写…"))
             })
@@ -1650,6 +1685,18 @@ impl Speaky {
                         .bg(rgb(SURFACE))
                         .children(self.archive.iter().enumerate().map(|(index, entry)| {
                             let play = entry.path.clone();
+                            let extracted = entry.path.to_string_lossy().ends_with(".speaker.wav");
+                            #[cfg(target_os = "macos")]
+                            let extract_button = (can_extract && !extracted).then(|| {
+                                let source = entry.path.clone();
+                                button("提取我的声音", false)
+                                    .id(("separate", index))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.extract_speaker(source.clone(), cx);
+                                    }))
+                            });
+                            #[cfg(not(target_os = "macos"))]
+                            let extract_button: Option<Div> = None;
                             let retry = entry.path.clone();
                             let resume = entry.path.clone();
                             let reveal = entry.path.clone();
@@ -1685,7 +1732,9 @@ impl Speaky {
                                         .min_w(px(0.))
                                         .pt(px(4.))
                                         .when(text.is_none(), |body| body.text_color(rgb(MUTED)))
+                                        .when(extracted, |body| body.child(settings::detail("声纹副本 · 可能漏字，请试听")))
                                         .child(text.clone().unwrap_or_else(|| label.into()))
+                                        .children(extract_button)
                                         .when_some(entry.recognizer.clone(), |body, recognizer| {
                                             body.child(settings::detail(recognizer))
                                         })

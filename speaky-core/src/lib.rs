@@ -24,3 +24,6 @@ pub mod hands_free;
 
 #[cfg(target_os = "macos")]
 pub mod speaker;
+
+#[cfg(target_os = "macos")]
+pub mod separation;
