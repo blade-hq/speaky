@@ -90,10 +90,42 @@ fn snapshot(board: *mut Object) -> Option<StrongPtr> {
     }
 }
 
+// setString:forType: can replace data without declaring a new owner.
+// Only compare content during cleanup or handoff. Reading our own promise
+// while waiting for the editor would manufacture a false read receipt.
+#[derive(Clone)]
+struct Published {
+    types: StrongPtr,
+    text: CFString,
+}
+impl Published {
+    fn matches(&self, board: *mut Object) -> bool {
+        unsafe {
+            let types: *mut Object = msg_send![board, types];
+            let same_types: BOOL = msg_send![types, isEqualToArray:*self.types];
+            if same_types != YES {
+                return false;
+            }
+            let kind = CFString::new("public.utf8-plain-text");
+            let value: CFStringRef =
+                msg_send![board,stringForType:kind.as_concrete_TypeRef() as *mut Object];
+            !value.is_null() && CFString::wrap_under_get_rule(value) == self.text
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Pending {
+    board: usize,
+    change: isize,
+    saved: StrongPtr,
+    published: Published,
+}
+
 thread_local! {
     // Two dictations can finish before the first verification timer fires.
     // Both must restore the original items, never the temporary transcript.
-    static PENDING: RefCell<Option<(usize, isize, StrongPtr)>> = const { RefCell::new(None) };
+    static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
 }
 
 pub(super) struct Pasteboard {
@@ -102,6 +134,7 @@ pub(super) struct Pasteboard {
     change: isize,
     read: Arc<AtomicBool>,
     _provider: StrongPtr,
+    published: Option<Published>,
     restore: bool,
 }
 
@@ -115,13 +148,13 @@ impl Pasteboard {
         unsafe {
             let initial: isize = msg_send![board, changeCount];
             let saved = PENDING
-                .with(|active| {
-                    active
-                        .borrow()
-                        .as_ref()
-                        .filter(|(id, stamp, _)| *id == board as usize && *stamp == initial)
-                        .map(|(_, _, saved)| saved.clone())
+                .with(|active| active.borrow().clone())
+                .filter(|last| {
+                    last.board == board as usize
+                        && last.change == initial
+                        && last.published.matches(board)
                 })
+                .map(|last| last.saved)
                 .or_else(|| snapshot(board))?;
             let read = Arc::new(AtomicBool::new(false));
             let payload = Box::new(Promise {
@@ -154,20 +187,35 @@ impl Pasteboard {
             }
             // Keep a transient dictation off Universal Clipboard.
             let change: isize = msg_send![board,prepareForNewContentsWithOptions:1usize];
-            let session = Self {
+            let mut session = Self {
                 board: StrongPtr::retain(board),
                 saved,
                 change,
                 read,
                 _provider: provider,
+                published: None,
                 restore: true,
             };
             let ok: BOOL = msg_send![board,writeObjects:objects];
             if ok != YES || !session.is_current() {
                 return None;
             }
+            let types: *mut Object = msg_send![board, types];
+            if types.is_null() {
+                return None;
+            }
+            let published = Published {
+                types: StrongPtr::new(msg_send![types, copy]),
+                text: CFString::new(text),
+            };
+            session.published = Some(published.clone());
             PENDING.with(|pending| {
-                *pending.borrow_mut() = Some((board as usize, change, session.saved.clone()))
+                *pending.borrow_mut() = Some(Pending {
+                    board: board as usize,
+                    change,
+                    saved: session.saved.clone(),
+                    published,
+                })
             });
             Some(session)
         }
@@ -180,10 +228,20 @@ impl Pasteboard {
         let change: isize = unsafe { msg_send![*self.board, changeCount] };
         self.change == change
     }
+    fn unchanged(&self) -> bool {
+        self.is_current()
+            && self
+                .published
+                .as_ref()
+                .is_none_or(|p| p.matches(*self.board))
+            && self.is_current()
+    }
+
     // No paste occurred. Make the transcript immediately available without
     // relying on a live provider (including after exiting Speaky).
     pub(super) fn manual(&mut self, text: &str) -> bool {
-        if !self.is_current() {
+        if !self.unchanged() {
+            self.restore = false;
             return false;
         }
         unsafe {
@@ -200,14 +258,13 @@ impl Drop for Pasteboard {
     fn drop(&mut self) {
         PENDING.with(|p| {
             let mut pending = p.borrow_mut();
-            if pending
-                .as_ref()
-                .is_some_and(|(id, c, _)| *id == *self.board as usize && *c == self.change)
-            {
+            if pending.as_ref().is_some_and(|entry| {
+                entry.board == *self.board as usize && entry.change == self.change
+            }) {
                 *pending = None;
             }
         });
-        if self.restore && self.is_current() {
+        if self.restore && self.unchanged() {
             unsafe {
                 let _: isize = msg_send![*self.board, clearContents];
                 let count: usize = msg_send![*self.saved, count];
@@ -335,6 +392,66 @@ mod tests {
             assert_eq!(read(board).as_deref(), Some("new copy"));
         });
     }
+    fn replace_in_place(board: *mut Object, text: &str, kind: &str) {
+        let value = CFString::new(text);
+        let ty = CFString::new(kind);
+        unsafe {
+            let ok: BOOL = msg_send![board,setString:value.as_concrete_TypeRef() as *mut Object forType:ty.as_concrete_TypeRef() as *mut Object];
+            assert_eq!(ok, YES);
+        }
+    }
+    #[test]
+    fn in_place_edits_win_even_when_change_count_is_unchanged() {
+        isolated(|board| {
+            for had_reader in [false, true] {
+                write(board, "original");
+                let mut pb = Pasteboard::on(board, "temporary").unwrap();
+                if had_reader {
+                    assert_eq!(read(board).as_deref(), Some("temporary"));
+                }
+                replace_in_place(board, "fresh text", "public.utf8-plain-text");
+                if !had_reader {
+                    assert!(!pb.manual("temporary"));
+                }
+                drop(pb);
+                assert_eq!(read(board).as_deref(), Some("fresh text"));
+            }
+        });
+    }
+
+    #[test]
+    fn in_place_new_format_is_not_cleared() {
+        isolated(|board| unsafe {
+            write(board, "original");
+            let pb = Pasteboard::on(board, "temporary").unwrap();
+            assert_eq!(read(board).as_deref(), Some("temporary"));
+            replace_in_place(board, "<b>new</b>", "public.html");
+            drop(pb);
+            let kind = CFString::new("public.html");
+            let value: CFStringRef =
+                msg_send![board,stringForType:kind.as_concrete_TypeRef() as *mut Object];
+            assert!(!value.is_null());
+            assert_eq!(
+                CFString::wrap_under_get_rule(value).to_string(),
+                "<b>new</b>"
+            );
+        });
+    }
+
+    #[test]
+    fn rapid_paste_snapshots_in_place_changes() {
+        isolated(|board| {
+            write(board, "old");
+            let first = Pasteboard::on(board, "first").unwrap();
+            replace_in_place(board, "replacement", "public.utf8-plain-text");
+            let second = Pasteboard::on(board, "second").unwrap();
+            drop(first);
+            assert_eq!(read(board).as_deref(), Some("second"));
+            drop(second);
+            assert_eq!(read(board).as_deref(), Some("replacement"));
+        });
+    }
+
     #[test]
     fn no_read_leaves_manual_paste_available() {
         isolated(|board| {

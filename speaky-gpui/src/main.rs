@@ -944,8 +944,10 @@ impl Speaky {
             let transcript = pipeline::transcribe_saved(&config, &draft)
                 .map_err(|error| format!("{error}\n录音已保存至 {}", draft.display()))?;
             let text = transcript.text;
-            let mut status = transcript.notice;
-            let mut fallback = false;
+            #[cfg(windows)]
+            let (mut status, mut fallback) = (transcript.notice, false);
+            #[cfg(not(windows))]
+            let (status, fallback) = (transcript.notice, false);
             #[cfg(windows)]
             if let RecordingDestination::External(target) = destination {
                 match target
@@ -1015,6 +1017,11 @@ impl Speaky {
     }
 
     fn clipboard_fallback(&mut self, text: &str, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if mac_dictation::protected_fallback() {
+            self.status = "锁屏或密码框已阻止复制，转写保留在历史中。".into();
+            return;
+        }
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
         let message = clipboard_notice::MESSAGE;
         #[cfg(target_os = "macos")]

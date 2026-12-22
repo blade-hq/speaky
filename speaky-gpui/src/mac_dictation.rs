@@ -59,6 +59,14 @@ pub(super) fn has_access() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
+pub(super) fn protected_fallback() -> bool {
+    locked()
+        || (has_access()
+            && frontmost_pid().is_some_and(|pid| {
+                pid as u32 != std::process::id() && secure(focused_field(pid).as_ref())
+            }))
+}
+
 pub(super) fn request_access() {
     if !has_access() {
         unsafe {
@@ -221,6 +229,9 @@ impl Target {
             let start = Instant::now();
             let mut read = None;
             let mut verdict = loop {
+                if locked() {
+                    break Verdict::Blocked;
+                }
                 let observed = expected
                     .as_ref()
                     .and_then(|_| attribute(&field, "AXValue"))
@@ -240,8 +251,12 @@ impl Target {
                 }
                 executor.timer(Duration::from_millis(50)).await;
             };
-            if verdict == Verdict::Manual && !clipboard.manual(&text) {
-                verdict = Verdict::Changed;
+            if verdict == Verdict::Manual {
+                if protected_fallback() {
+                    verdict = Verdict::Blocked;
+                } else if !clipboard.manual(&text) {
+                    verdict = Verdict::Changed;
+                }
             }
             drop(clipboard);
             let _ = entity.update(cx, |view, cx| {
@@ -250,6 +265,7 @@ impl Target {
                 }
                 view.status = match verdict {
                     Verdict::Confirmed => "已输入到停止时的输入框。".into(),
+                    Verdict::Blocked => "锁屏或密码框已阻止复制，转写保留在历史中。".into(),
                     Verdict::Read => {
                         "应用已读取粘贴内容，无法核对正文。转写已保存在历史中。".into()
                     }
@@ -480,6 +496,7 @@ enum Verdict {
     Confirmed,
     Read,
     Changed,
+    Blocked,
     Manual,
 }
 
