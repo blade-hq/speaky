@@ -75,7 +75,8 @@ jobs:
       - name: Exercise default-microphone reconnect and cancellation
         timeout-minutes: 6
         shell: pwsh
-        run: cargo test --release --locked -p speaky-gpui --features windows-hands-free --bin speaky-gpui hands_free::tests::
+        run: |
+          cargo test --release --locked -p speaky-gpui --features windows-hands-free --bin speaky-gpui hands_free::tests::
       - name: Install public keyword and speaker models
         timeout-minutes: 6
         shell: pwsh
