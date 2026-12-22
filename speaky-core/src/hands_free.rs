@@ -18,11 +18,19 @@ struct Detector {
     model: KeywordSpotter,
     stream: OnlineStream,
     tail: VecDeque<i16>,
-    quiet: usize,
+    peak: f32,
 }
 impl Detector {
-    fn load() -> Result<Self, String> {
+    fn load(ending: bool) -> Result<Self, String> {
         let dir = Config::config_dir().join("wake");
+        let upgraded = dir.join("zh-en-3M");
+        let dir = if upgraded.join("tokens.txt").is_file() {
+            upgraded
+        } else {
+            dir
+        };
+        let wake = include_str!("../assets/wake.txt");
+        let stop = include_str!("../assets/stop.txt");
         let file = |name: &str| {
             let path = dir.join(name);
             if !path.is_file() {
@@ -31,9 +39,10 @@ impl Detector {
             Ok(Some(path.to_string_lossy().into_owned()))
         };
         let mut c = KeywordSpotterConfig {
-            keywords_score: 1.5,
-            keywords_threshold: 0.15,
-            keywords_buf: Some(include_str!("../assets/wake.txt").trim().to_owned()),
+            max_active_paths: 16,
+            keywords_score: 2.0,
+            keywords_threshold: 0.05,
+            keywords_buf: Some(if ending { stop } else { wake }.trim().to_owned()),
             ..Default::default()
         };
         c.model_config.tokens = file("tokens.txt")?;
@@ -47,27 +56,23 @@ impl Detector {
             model,
             stream,
             tail: VecDeque::new(),
-            quiet: 0,
+            peak: 0.,
         })
     }
     fn feed(&mut self, pcm: &[i16]) -> Option<(String, Vec<i16>)> {
-        // Discard long runs of digital silence. Reset the acoustic context
-        // before the next phrase rather than carrying it across idle periods.
-        if pcm.iter().all(|s| s.unsigned_abs() < 64) {
-            self.quiet += pcm.len();
-            if self.quiet >= RATE {
-                if !self.tail.is_empty() {
-                    self.stream = self.model.create_stream();
-                    self.tail.clear()
-                }
-                return None;
-            }
-        } else {
-            self.quiet = 0
-        }
+        // Preserve soft onsets and the decoder's silence context. Only scale
+        // KWS audio; the history, pre-roll and ASR stream keep the original PCM.
+        let level = pcm
+            .iter()
+            .map(|v| v.unsigned_abs())
+            .max()
+            .unwrap_or_default() as f32;
+        let release = (-(pcm.len() as f32) / RATE as f32).exp();
+        self.peak = level.max(self.peak * release);
+        let gain = (9000.0 / self.peak.max(1.)).clamp(1., 8.);
         self.tail.extend(pcm);
-        self.tail.drain(..self.tail.len().saturating_sub(5120));
-        let audio: Vec<_> = pcm.iter().map(|&s| s as f32 / 32768.).collect();
+        self.tail.drain(..self.tail.len().saturating_sub(2560));
+        let audio: Vec<_> = pcm.iter().map(|&s| s as f32 * gain / 32768.).collect();
         self.stream.accept_waveform(RATE as i32, &audio);
         while self.model.is_ready(&self.stream) {
             self.model.decode(&self.stream);
@@ -80,7 +85,7 @@ impl Detector {
                 // short detection lag, never a timestamp-relative idle clip.
                 let prefix = self.tail.drain(..).collect();
                 self.stream = self.model.create_stream();
-                self.quiet = 0;
+                self.peak = 0.;
                 return Some((hit.keyword, prefix));
             }
         }
@@ -91,6 +96,7 @@ impl Detector {
 pub struct Listener {
     mic: AudioRecorder,
     detector: Detector,
+    ending: Detector,
     config: Config,
     last_input: std::time::Instant,
 }
@@ -98,7 +104,8 @@ impl Listener {
     pub fn open() -> Result<Self, String> {
         let config = Config::load().map_err(|e| e.to_string())?;
         engines::recognition_engine(&config)?;
-        let detector = Detector::load()?;
+        let detector = Detector::load(false)?;
+        let ending = Detector::load(true)?;
         let a = &config.core.asr;
         let mut mic = AudioRecorder::new_with_name(
             a.audio_device,
@@ -109,6 +116,7 @@ impl Listener {
         Ok(Self {
             mic,
             detector,
+            ending,
             config,
             last_input: std::time::Instant::now(),
         })
@@ -130,7 +138,7 @@ impl Listener {
         self.mic.promote(prefix);
         (
             session::from_listener(self.mic, path),
-            Turn::new(self.detector, self.config, prefix.len()),
+            Turn::new(self.ending, self.config, prefix.len()),
         )
     }
 }
@@ -151,14 +159,14 @@ fn trim(s: &str) -> &str {
 }
 fn parse(source: &str, spoken_stop: bool) -> Result<Action, String> {
     let mut body = trim(source);
-    for wake in [WAKE, "卡巴司机"] {
+    for wake in [WAKE, "卡巴司机", "卡拉斯基", "卡拉司机"] {
         if let Some(rest) = body.strip_prefix(wake) {
             body = trim(rest);
             break;
         }
     }
     let mut ended = false;
-    for wake in [WAKE, "卡巴司机"] {
+    for wake in [WAKE, "卡巴司机", "卡拉斯基", "卡拉司机"] {
         if let Some(before) = body.strip_suffix(wake) {
             let before = trim(before);
             if before.ends_with("取消") {
@@ -210,6 +218,7 @@ pub struct Turn {
     cursor: usize,
     spoken_stop: bool,
     heard: bool,
+    voiced: usize,
     elapsed: usize,
     last_input: std::time::Instant,
 }
@@ -236,6 +245,7 @@ impl Turn {
             cursor,
             spoken_stop: false,
             heard: false,
+            voiced: 0,
             elapsed: 0,
             last_input: std::time::Instant::now(),
         }
@@ -288,9 +298,20 @@ impl Turn {
             return Signal::Continue;
         }
         self.elapsed += pcm.len();
-        self.heard |= pcm
-            .chunks(320)
-            .any(|c| c.iter().map(|x| x.unsigned_abs() as usize).sum::<usize>() > 320 * c.len());
+        // Require sustained activity instead of counting a single click.
+        for frame in pcm.chunks(320) {
+            let mean = frame
+                .iter()
+                .map(|x| x.unsigned_abs() as usize)
+                .sum::<usize>()
+                / frame.len();
+            if mean > 48 {
+                self.voiced += frame.len()
+            } else {
+                self.voiced = self.voiced.saturating_sub(frame.len() / 2)
+            }
+            self.heard |= self.voiced >= RATE / 12;
+        }
         if let Some((word, _)) = self.detector.feed(pcm) {
             match word.as_str() {
                 "取消卡巴斯基" => return Signal::Cancel,
@@ -394,7 +415,7 @@ mod tests {
     #[ignore = "requires local model and SPEAKY_SAMPLES PCM directory"]
     fn replay() {
         for seconds in [0, 3, 4, 17] {
-            let mut d = Detector::load().unwrap();
+            let mut d = Detector::load(false).unwrap();
             for (i, expected) in [
                 (8, Signal::Stop),
                 (9, Signal::Stop),
@@ -419,16 +440,61 @@ mod tests {
                 assert!(!prefix.is_empty() && prefix.len() < RATE * 2);
                 let mut config = Config::default();
                 config.engine.current = "local".into();
-                let mut turn = Turn::new(d, config, prefix.len());
+                let mut turn = Turn::new(Detector::load(true).unwrap(), config, prefix.len());
                 assert_eq!(
                     chunks
                         .map(|c| turn.detect(c))
                         .find(|s| *s != Signal::Continue),
                     Some(expected)
                 );
-                d = Detector::load().unwrap();
+                d = Detector::load(false).unwrap();
             }
         }
+    }
+
+    #[test]
+    #[ignore = "local-only replay of a user-supplied 16 kHz mono S16LE wake sample"]
+    fn office_wake() {
+        let expected: f32 = std::env::var("SPEAKY_WAKE_SECONDS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let data = std::fs::read(std::env::var("SPEAKY_WAKE_SAMPLE").unwrap()).unwrap();
+        let mut detector = Detector::load(false).unwrap();
+        let mut end = Detector::load(true).unwrap();
+        let mut hits = 0;
+        let mut stops = 0;
+        for scale in [1.0, 0.5, 0.25] {
+            for offset in (0..2560).step_by(320) {
+                let mut audio = vec![0; offset];
+                audio.extend(
+                    data.chunks_exact(2)
+                        .map(|c| (i16::from_le_bytes([c[0], c[1]]) as f32 * scale) as i16),
+                );
+                for d in [&mut detector, &mut end] {
+                    d.stream = d.model.create_stream();
+                    d.tail.clear();
+                    d.peak = 0.;
+                }
+                let mut frames = audio.chunks(1040).enumerate();
+                let time =
+                    |n: usize| ((n + 1) * 1040) as f32 / RATE as f32 - offset as f32 / RATE as f32;
+                let start = frames
+                    .by_ref()
+                    .find_map(|(n, c)| detector.feed(c).map(|_| time(n)));
+                let stop = frames.find_map(|(n, c)| end.feed(c).map(|(word, _)| (word, time(n))));
+                println!("gain {scale} phase {offset}: {start:?} {stop:?}");
+                if start.is_some_and(|t| (t - expected).abs() < 0.55) {
+                    hits += 1;
+                    if stop.is_some_and(|(word, t)| word == "完毕卡巴斯基" && t > expected + 1.0)
+                    {
+                        stops += 1
+                    }
+                }
+            }
+        }
+        println!("wake {hits}/24 stop {stops}/24");
+        assert!(hits >= 22 && stops >= 20)
     }
 
     #[test]
@@ -443,7 +509,7 @@ mod tests {
             (11, "控制提交"),
             (12, "确认提交"),
         ] {
-            let mut d = Detector::load().unwrap();
+            let mut d = Detector::load(false).unwrap();
             let data = std::fs::read(format!(
                 "{}/0-170-{i}.pcm",
                 std::env::var("SPEAKY_SAMPLES").unwrap()
@@ -460,7 +526,7 @@ mod tests {
             assert_eq!(word, WAKE);
             let mic = AudioRecorder::new(None, 1.).unwrap();
             mic.promote(&prefix);
-            let mut turn = Turn::new(d, config.clone(), prefix.len());
+            let mut turn = Turn::new(Detector::load(true).unwrap(), config.clone(), prefix.len());
             let mut signal = Signal::Continue;
             for chunk in chunks {
                 mic.simulate_input(chunk);
