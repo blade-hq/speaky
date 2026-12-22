@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod profile;
 use super::{
     audio::AudioRecorder, button, config::Config, drafts, hotkey, onboarding::Anchor, page_heading,
     Page, Speaky, BORDER, MUTED, SURFACE,
@@ -58,6 +60,8 @@ enum ServiceCheck {
 
 #[derive(Default)]
 pub struct SettingsPage {
+    #[cfg(target_os = "macos")]
+    profile: profile::Profile,
     config: Option<Config>,
     devices: Vec<(u32, String)>,
     picker: Option<Picker>,
@@ -569,6 +573,8 @@ impl Speaky {
                 self.organizer_enabled = config.llm.enabled;
                 self.organizer_learning = config.llm.learns_preferences();
                 self.settings.config = Some(config);
+                #[cfg(target_os = "macos")]
+                self.select_profile_device(AudioRecorder::default_input_name());
             }
             Err(_) => {
                 self.organizer_enabled = false;
@@ -1199,9 +1205,10 @@ impl Speaky {
                 }),
             ],
         );
-        body.child(capture)
-            .child(self.input_status(cx))
-            .child(recognition)
+        let body = body.child(capture).child(self.input_status(cx));
+        #[cfg(target_os = "macos")]
+        let body = body.child(self.profile_section(busy, cx));
+        body.child(recognition)
             .child(self.organizer_section(config, busy, cx))
     }
 

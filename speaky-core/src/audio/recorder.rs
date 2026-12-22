@@ -217,6 +217,19 @@ impl AudioRecorder {
         })
     }
 
+    /// Use the device that successfully produced audio, including after fallback.
+    pub fn input_name(&self) -> Option<String> {
+        self.device
+            .as_ref()?
+            .name()
+            .ok()
+            .filter(|n| !n.trim().is_empty())
+    }
+
+    pub fn default_input_name() -> Option<String> {
+        cpal::default_host().default_input_device()?.name().ok()
+    }
+
     /// Get list of available input devices
     ///
     /// # Returns
@@ -272,7 +285,7 @@ impl AudioRecorder {
         self.start_with_frames(Self::recorded_frames(wav)?)
     }
 
-    fn recorded_frames(wav: &[u8]) -> Result<Vec<i16>, String> {
+    pub(crate) fn recorded_frames(wav: &[u8]) -> Result<Vec<i16>, String> {
         let payload = wav.get(44..).filter(|payload| {
             wav.starts_with(b"RIFF")
                 && wav.get(8..16) == Some(b"WAVEfmt ")

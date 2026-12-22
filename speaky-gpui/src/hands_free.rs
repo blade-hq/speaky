@@ -13,6 +13,7 @@ pub(super) struct Voice {
     pending: Option<(Target, String, Instant)>,
     finishing: bool,
     last_check: Option<Instant>,
+    checking_input: bool,
     config_time: Option<std::time::SystemTime>,
 }
 impl Voice {
@@ -24,18 +25,71 @@ impl Voice {
 }
 
 impl Speaky {
+    // Rebind only an idle listener. Never splice a second microphone into
+    // a recording, or use a requested device index for speaker calibration.
+    pub(super) fn refresh_default_input(&mut self, cx: &mut Context<Self>) {
+        if self.voice.checking_input
+            || self.recording.is_some()
+            || self.starting
+            || self.transcribing
+            || (self.page != Page::Settings
+                && !self
+                    .voice
+                    .listener
+                    .as_ref()
+                    .is_some_and(Listener::follows_default))
+        {
+            return;
+        }
+        self.voice.checking_input = true;
+        let task = cx.background_spawn(async { audio::AudioRecorder::default_input_name() });
+        cx.spawn(async move |entity, cx| {
+            let default = task.await;
+            let _ = entity.update(cx, |view, cx| {
+                view.voice.checking_input = false;
+                if view.recording.is_some() || view.starting || view.transcribing {
+                    return;
+                }
+                if view
+                    .voice
+                    .listener
+                    .as_ref()
+                    .is_some_and(|l| l.default_changed(default.as_deref()))
+                {
+                    view.voice.pause();
+                    view.status = "默认麦克风已更换，正在重新连接。".into();
+                    cx.notify();
+                }
+                if view.page == Page::Settings {
+                    view.select_profile_device(default);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn voice_controls(&self, cx: &mut Context<Self>) -> Div {
         let on = self.voice.enabled;
         let state = if !on {
             "说「卡巴斯基」开始，再说一次结束"
         } else if self.voice.pending.is_some() {
             "等待「确认提交」 · 20 秒内有效"
+        } else if matches!(
+            self.recording.as_ref().map(|r| &r.destination),
+            Some(RecordingDestination::Profile(..))
+        ) {
+            "声纹录音中 · 已暂停监听"
         } else if self.recording.is_some() {
             "说「卡巴斯基」结束，或「取消卡巴斯基」"
         } else if let Some(listener) = &self.voice.listener {
             listener
                 .rescue_status()
-                .unwrap_or("正在听唤醒词 · 卡巴斯基")
+                .unwrap_or(if listener.calibrated() {
+                    "已校准 · 卡巴斯基"
+                } else {
+                    "正在听唤醒词 · 卡巴斯基"
+                })
         } else if self.voice.opening {
             "正在准备麦克风…"
         } else {

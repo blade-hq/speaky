@@ -116,6 +116,7 @@ impl Detector {
 pub struct Listener {
     rescue: Option<rescue::Rescue>,
     mic: AudioRecorder,
+    system_input: Option<String>,
     detector: Detector,
     ending: Detector,
     config: Config,
@@ -126,10 +127,6 @@ impl Listener {
         let config = Config::load().map_err(|e| e.to_string())?;
         engines::recognition_engine(&config)?;
         let mut detector = Detector::load(false)?;
-        if verify_speaker {
-            detector.strict = enable_rescue;
-            detector.verifier = Some(crate::speaker::Verifier::load()?);
-        }
         let ending = Detector::load(true)?;
         let a = &config.core.asr;
         let mut mic = AudioRecorder::new_with_name(
@@ -137,15 +134,38 @@ impl Listener {
             a.audio_device_name.as_deref(),
             a.audio_gain,
         )?;
+        let system_input = if a.audio_device.is_none() && a.audio_device_name.is_none() {
+            AudioRecorder::default_input_name()
+        } else {
+            None
+        };
         mic.listen()?;
+        let name = mic.input_name();
+        if verify_speaker {
+            detector.strict = enable_rescue;
+            detector.verifier = Some(crate::speaker::Verifier::for_device(name.as_deref())?);
+        }
         Ok(Self {
             mic,
-            rescue: (verify_speaker && enable_rescue).then(rescue::Rescue::new),
+            system_input,
+            rescue: (verify_speaker && enable_rescue).then(|| rescue::Rescue::for_device(name)),
             detector,
             ending,
             config,
             last_input: std::time::Instant::now(),
         })
+    }
+    pub fn default_changed(&self, input: Option<&str>) -> bool {
+        matches!((self.system_input.as_deref(), input), (Some(a),Some(b)) if a != b)
+    }
+    pub fn follows_default(&self) -> bool {
+        self.system_input.is_some()
+    }
+    pub fn calibrated(&self) -> bool {
+        self.detector
+            .verifier
+            .as_ref()
+            .is_some_and(|v| v.calibrated)
     }
     pub fn rescue_status(&self) -> Option<&'static str> {
         self.rescue.as_ref().map(|r| {
@@ -617,8 +637,14 @@ mod tests {
         let mut detector = Detector::load(false).unwrap();
         let mut end = Detector::load(true).unwrap();
         if crate::speaker::enrolled() {
-            detector.verifier = Some(crate::speaker::Verifier::load().unwrap());
-            end.verifier = Some(crate::speaker::Verifier::load().unwrap());
+            let device = std::env::var("SPEAKY_TEST_MIC").ok();
+            for d in [&mut detector, &mut end] {
+                let verifier = crate::speaker::Verifier::for_device(device.as_deref()).unwrap();
+                if device.is_some() {
+                    assert!(verifier.calibrated);
+                }
+                d.verifier = Some(verifier);
+            }
         }
         let mut hits = 0;
         let mut stops = 0;

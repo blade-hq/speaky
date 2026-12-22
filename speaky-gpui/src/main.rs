@@ -41,6 +41,8 @@ use gpui::{
 };
 use icons::Icon;
 use onboarding::{Anchor, Step};
+#[cfg(target_os = "macos")]
+use speaky_core::speaker::RecordingTask;
 use speaky_core::{
     audio, config, drafts, engines, history, hotkey, model_packs, pipeline, playback, polish,
     polish_benchmark, polish_preferences,
@@ -99,6 +101,14 @@ struct Recording {
 
 impl Recording {
     fn caption(&self) -> Option<&str> {
+        #[cfg(target_os = "macos")]
+        if let RecordingDestination::Profile(task, _, _) = self.destination {
+            return Some(match task {
+                RecordingTask::Test => "声纹测试 · 8 秒后自动结束",
+                RecordingTask::Enroll => "本地声纹登记 · 32 秒后自动结束",
+                RecordingTask::Calibrate => "麦克风校准 · 32 秒后自动结束",
+            });
+        }
         if !self.preview_enabled {
             return None;
         }
@@ -117,6 +127,8 @@ enum RecordingDestination {
     MacExternal,
     #[cfg(target_os = "macos")]
     Voice(Box<speaky_core::hands_free::Turn>),
+    #[cfg(target_os = "macos")]
+    Profile(RecordingTask, Option<String>, Instant),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,6 +136,8 @@ enum RecordingStart {
     Button,
     Desktop,
     Resume,
+    #[cfg(target_os = "macos")]
+    Profile(RecordingTask),
 }
 
 struct PendingSave {
@@ -353,6 +367,9 @@ impl Speaky {
             let transcribe_after_save = !cancelled
                 && (recording.preview_enabled
                     || !matches!(recording.destination, RecordingDestination::Archive));
+            #[cfg(target_os = "macos")]
+            let transcribe_after_save = transcribe_after_save
+                && !matches!(recording.destination, RecordingDestination::Profile(..));
             if recording.preview_enabled && !cancelled {
                 self.finalizing_preview = recording.preview.text;
             }
@@ -383,6 +400,13 @@ impl Speaky {
                 } else {
                     String::new()
                 };
+                #[cfg(target_os = "macos")]
+                if let RecordingDestination::Profile(task, device, _) = pending.destination {
+                    if !silent {
+                        self.process_profile(task, device, pending.audio, cx);
+                    }
+                    return;
+                }
                 if !silent && pending.transcribe_after_save {
                     if self.tour.at(Step::Record)
                         && self.page == Page::Home
@@ -473,11 +497,25 @@ impl Speaky {
                         view.stop_playback();
                         view.finalizing_preview.clear();
                         view.transcript_scroll.set_offset(point(px(0.), px(0.)));
+                        #[cfg(target_os = "macos")]
+                        let (destination, preview_enabled) = match source {
+                            RecordingStart::Profile(task) => (
+                                RecordingDestination::Profile(
+                                    task,
+                                    recorder.input_name(),
+                                    Instant::now(),
+                                ),
+                                false,
+                            ),
+                            _ => (destination, true),
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let preview_enabled = true;
                         view.recording = Some(Recording {
                             recorder,
                             draft,
                             destination,
-                            preview_enabled: true,
+                            preview_enabled,
                             preview_pending: None,
                             preview,
                             generation: uuid::Uuid::new_v4(),
@@ -530,7 +568,7 @@ impl Speaky {
         match overlay::RecordingOverlay::open(
             cx,
             show_controls,
-            recording.preview_enabled,
+            recording.caption().is_some(),
             move |cx| {
                 let _ = finish.update(cx, Speaky::stop_recording);
             },
@@ -863,6 +901,10 @@ impl Speaky {
             || self.unsaved.is_some()
             || self.recognition_model_busy()
         {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(destination, RecordingDestination::Profile(..)) {
             return;
         }
         #[cfg(target_os = "macos")]
@@ -1624,10 +1666,14 @@ impl Speaky {
     fn history_page(&self, cx: &mut Context<Self>) -> Div {
         let older_text = history::standalone(&self.archive);
         #[cfg(target_os = "macos")]
-        let can_extract = !self.separating && self.recording.is_none() && !self.transcribing
+        let can_extract = !self.separating
+            && self.recording.is_none()
+            && !self.transcribing
             && speaky_core::separation::available();
         #[cfg(target_os = "macos")]
-        let notice = self.separating.then(|| settings::detail("正在本机分离人声，完成后将新增一条声纹副本…"));
+        let notice = self
+            .separating
+            .then(|| settings::detail("正在本机分离人声，完成后将新增一条声纹副本…"));
         #[cfg(not(target_os = "macos"))]
         let notice: Option<Div> = None;
         div()
@@ -1739,7 +1785,11 @@ impl Speaky {
                                         .min_w(px(0.))
                                         .pt(px(4.))
                                         .when(text.is_none(), |body| body.text_color(rgb(MUTED)))
-                                        .when(extracted, |body| body.child(settings::detail("声纹副本 · 可能漏字，请试听")))
+                                        .when(extracted, |body| {
+                                            body.child(settings::detail(
+                                                "声纹副本 · 可能漏字，请试听",
+                                            ))
+                                        })
                                         .child(text.clone().unwrap_or_else(|| label.into()))
                                         .children(extract_button)
                                         .when_some(entry.recognizer.clone(), |body, recognizer| {
@@ -2315,6 +2365,8 @@ fn main() {
                                             cx.notify();
                                         }
                                     }
+                                    #[cfg(target_os = "macos")]
+                                    view.refresh_default_input(cx);
                                     view.checkpoint(cx);
                                 })
                                 .is_err()
@@ -2329,6 +2381,8 @@ fn main() {
                             if entity
                                 .update(cx, |view, cx| {
                                     view.poll_preview(cx);
+                                    #[cfg(target_os = "macos")]
+                                    view.poll_profile(cx);
                                     #[cfg(target_os = "macos")]
                                     view.poll_voice(cx);
                                     if view.diagnostics.checking {

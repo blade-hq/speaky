@@ -4,6 +4,11 @@ use crate::{config::Config, drafts};
 use sherpa_onnx::{SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig};
 use std::{collections::VecDeque, path::PathBuf};
 
+mod calibration;
+mod recording;
+pub use calibration::{calibrate, check, is_calibrated, reset_calibration};
+pub use recording::RecordingTask;
+
 const RATE: usize = 16000;
 const WINDOW: usize = RATE * 14 / 10;
 const THRESHOLD: f32 = 0.35;
@@ -16,6 +21,7 @@ pub fn enrolled() -> bool {
     profile_path().exists()
 }
 pub fn forget() -> Result<(), String> {
+    calibration::clear()?;
     std::fs::remove_file(profile_path()).map_err(|e| e.to_string())
 }
 fn model() -> Result<SpeakerEmbeddingExtractor, String> {
@@ -63,48 +69,71 @@ fn average(rows: &[Vec<f32>]) -> Option<Vec<f32>> {
     }
     normalize(sum)
 }
-/// Use non-silent four-second windows. Store one centroid, never the source audio.
-pub fn enroll(pcm: &[i16]) -> Result<usize, String> {
+pub fn available() -> bool {
+    Config::config_dir().join("speaker/campplus.onnx").is_file()
+}
+
+// Estimate the floor of each clip from its quietest 10%. Fixed amplitude
+// cutoffs reject otherwise usable far-field speech. This gate only chooses
+// reference/test audio. Neither speaker acceptance threshold changes.
+fn speech_frames(c: &[i16]) -> usize {
+    let mut levels: Vec<_> = c
+        .chunks_exact(320)
+        .map(|b| b.iter().map(|x| x.unsigned_abs() as usize).sum::<usize>())
+        .collect();
+    if levels.is_empty() {
+        return 0;
+    }
+    levels.sort_unstable();
+    let floor = (levels[levels.len() / 10] * 8 / 5).max(320 * 8);
+    levels.iter().filter(|&&level| level > floor).count()
+}
+
+fn extract(pcm: &[i16], anchor: Option<&[f32]>) -> Result<(Vec<f32>, usize), String> {
     let m = model()?;
     let mut rows: Vec<_> = pcm
         .chunks_exact(4 * RATE)
-        .filter(|c| {
-            c.chunks_exact(320)
-                .filter(|b| b.iter().map(|x| x.unsigned_abs() as usize).sum::<usize>() > 320 * 40)
-                .count()
-                >= 80
-        })
+        .filter(|c| speech_frames(c) >= 80)
         .filter_map(|c| embed(&m, c))
         .collect();
+    let initial = rows.len();
     let center = average(&rows).ok_or("没有可用语音")?;
-    rows.retain(|r| dot(r, &center) >= 0.50);
-    if rows.len() < 5 {
-        return Err("有效样本不足，请录制至少 20 秒清晰的单人语音。".into());
+    rows.retain(|r| dot(r, &center) >= 0.50 && anchor.is_none_or(|a| dot(a, r) >= THRESHOLD));
+    if rows.len() < 5 || rows.len() * 4 < initial * 3 {
+        return Err("有效且一致的语音不足，请录制约 30 秒清晰的单人语音。".into());
     }
-    let reference = average(&rows).ok_or("无法提取稳定声纹")?;
+    Ok((average(&rows).ok_or("无法提取稳定声纹")?, rows.len()))
+}
+
+/// Store only one normalized centroid. Never rewrite the master on calibration.
+pub fn enroll(pcm: &[i16]) -> Result<usize, String> {
+    let (reference, count) = extract(pcm, None)?;
     drafts::write_atomically(
         &profile_path(),
         &serde_json::to_vec(&reference).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    Ok(rows.len())
+    calibration::clear()?;
+    Ok(count)
 }
 
 pub(crate) struct Verifier {
     extractor: SpeakerEmbeddingExtractor,
     reference: Vec<f32>,
+    pub(crate) calibrated: bool,
     samples: VecDeque<i16>,
 }
 impl Verifier {
+    #[cfg(test)]
     pub(crate) fn load() -> Result<Self, String> {
-        let bytes = std::fs::read(profile_path()).map_err(|_| "无法读取本地声纹，已暂停监听")?;
-        let reference = serde_json::from_slice(&bytes)
-            .ok()
-            .and_then(normalize)
-            .ok_or("声纹数据无效，请重新登记")?;
+        Self::for_device(None)
+    }
+    pub(crate) fn for_device(device: Option<&str>) -> Result<Self, String> {
+        let (reference, calibrated) = calibration::reference(device)?;
         Ok(Self {
             extractor: model()?,
             reference,
+            calibrated,
             samples: VecDeque::with_capacity(WINDOW),
         })
     }
@@ -131,6 +160,17 @@ impl Verifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quiet_speech_can_qualify_but_stationary_sound_and_clicks_do_not() {
+        let mut x = vec![51; 4 * RATE];
+        assert_eq!(speech_frames(&x), 0);
+        x.fill(12);
+        x[0] = i16::MAX;
+        assert_eq!(speech_frames(&x), 1);
+        x[RATE..3 * RATE].fill(25);
+        assert!(speech_frames(&x) >= 100);
+        assert_eq!(speech_frames(&[]), 0);
+    }
     #[test]
     fn rejects_invalid_and_mismatched_profiles() {
         assert!(normalize(vec![0.; DIM]).is_none());

@@ -32,7 +32,15 @@ Windows 构建后也可双击 `start-windows.cmd`。在「听写」首页点击�
 
 待机只识别唤醒词，录音期间只匹配结束和取消词。本地关键词检测单独对弱信号做最高 8 倍的动态增益，保存与转写使用原始音量。
 
-可选的本地声纹过滤使用 CAM++。退出 Speaky 后，在仓库根目录运行 `scripts/speaker-profile.sh enroll /path/to/单人录音.m4a` 登记，首次会下载模型，需要 Cargo 和 ffmpeg。声纹保存在 `~/Library/Application Support/speaky/speaker/campplus-v1.json`。重新启动后默认启用，工作台可临时关闭。要删除声纹，退出后运行 `scripts/speaker-profile.sh forget`。
+### 本地声纹与更换麦克风
+
+macOS 在仓库根目录运行 `scripts/speaker-profile.sh install` 安装 CAM++。模型装好后，登记、测试和校准均在本机完成。每个配置目录保存一个人的主声纹，同一账号下的不同人应使用不同的 `SPEAKY_CONFIG_DIR`。声音特征可以用于身份比对，请妥善保管。
+
+- 首次在「设置 → 本地声纹」点击「登记 32 秒」，在较安静处用自然音量单独讲话。应用从 16 kHz 单声道音频中筛选至少 5 个稳定的 4 秒片段，用预训练模型计算 192 维参考向量。无需个人训练。
+- 换设备先用「测试 8 秒」查看相似度。换麦影响明显时，点「校准 32 秒」补录。相似度是多个短片段的中位数，不能当成唤醒成功率。强混响、背景谈话和远距离都可能降低识别率。
+- 校准记录绑定实际打开的设备名和主声纹。同名设备共享校准。监听时跟随系统默认输入的更换，正在录音时不切换。校准须匹配主声纹，日常语音不会自动加入。可点「撤销校准」恢复此设备的原声纹。设置页的原始录音会保存在本地历史，不走转写，可以手动删除。
+- 已有录音可在退出 Speaky 后运行 `scripts/speaker-profile.sh enroll /path/to/单人录音.m4a`，需要 Cargo 和 ffmpeg。此命令会覆盖原声纹并清除设备校准。`devices` 列出设备，`check 文件 设备名` 测试，`calibrate 文件 设备名` 校准，`reset 设备名` 撤销。带空格的文件名和设备名需加引号。
+- macOS 默认将主声纹和校准向量分别保存在 `~/Library/Application Support/speaky/speaker/` 的 `campplus-v1.json` 和 `campplus-microphones-v1.json`。退出应用后运行 `scripts/speaker-profile.sh forget` 删除声纹和设备校准。历史录音需另行删除。
 
 声纹只核对唤醒和语音结束。唤醒不匹配时不开始听写，结束不匹配时取消操作并保留本地录音。取消词不限制说话人。多人同时说话可能导致误拒或混入转写。此功能无法分离人声或防范录音回放。
 

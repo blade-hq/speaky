@@ -41,12 +41,16 @@ pub(super) struct Rescue {
 }
 
 impl Rescue {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::for_device(None)
+    }
+    pub fn for_device(device: Option<String>) -> Self {
         // Rendezvous only. Never queue additional audio behind slow inference.
         let (tx, input) = mpsc::sync_channel(0);
         let (output, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = worker(input, output);
+            let _ = worker(input, output, device.as_deref());
         });
         Self {
             tx,
@@ -164,10 +168,14 @@ fn needs_separation(similarity: Option<f32>, ending: bool) -> bool {
     similarity.is_some_and(|s| s.is_finite() && s < 0.60 && (ending || s >= 0.07))
 }
 
-fn worker(input: Receiver<Frame>, output: mpsc::Sender<Reply>) -> io::Result<()> {
+fn worker(
+    input: Receiver<Frame>,
+    output: mpsc::Sender<Reply>,
+    device: Option<&str>,
+) -> io::Result<()> {
     let root = Config::config_dir().join("speaker");
     let mut detector = Detector::load(false).map_err(io::Error::other)?;
-    detector.verifier = Some(Verifier::load().map_err(io::Error::other)?);
+    detector.verifier = Some(Verifier::for_device(device).map_err(io::Error::other)?);
     let mut child = Command::new(root.join("separation/bin/python"))
         .args([
             "-I",
