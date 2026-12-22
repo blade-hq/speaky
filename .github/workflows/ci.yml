@@ -43,6 +43,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # rust-cache restores Cargo fingerprints but not the prebuilt native
+      # .lib and DLL files. Rerun only the script which stages those files.
+      - name: Refresh Sherpa native libraries after restoring Rust dependencies
+        run: cargo clean --release --locked -p sherpa-onnx-sys
       - name: Build the optional desktop client with the Windows SDK
         shell: pwsh
         run: |
