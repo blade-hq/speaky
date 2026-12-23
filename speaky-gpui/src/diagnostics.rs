@@ -20,6 +20,14 @@ pub(crate) struct Diagnostics {
 }
 
 impl Speaky {
+    #[cfg(target_os = "macos")]
+    pub(super) fn reset_mic_diagnostics(&mut self) {
+        if !self.diagnostics.checking {
+            self.diagnostics.notice.clear();
+            self.diagnostics.level.store(0, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn test_microphone(&mut self, cx: &mut Context<Self>) {
         if self.diagnostics.checking || self.recording.is_some() || self.starting {
             return;
@@ -62,6 +70,8 @@ impl Speaky {
                 Err("麦克风权限未开通，请在系统设置中允许访问。".into())
             };
             let _ = entity.update(cx, |view, cx| {
+                #[cfg(target_os = "macos")]
+                view.refresh_permissions(false, cx);
                 view.diagnostics.checking = false;
                 view.diagnostics.notice = result.unwrap_or_else(|e| format!("麦克风检测失败：{e}"));
                 cx.notify();
@@ -85,7 +95,7 @@ impl Speaky {
             .map(|r| r.recorder.get_audio_level())
             .unwrap_or_else(|| f32::from_bits(self.diagnostics.level.load(Ordering::Relaxed)));
         let text = if self.diagnostics.notice.is_empty() {
-            "麦克风：待检测"
+            "尚未测试麦克风音量"
         } else {
             &self.diagnostics.notice
         };
@@ -136,15 +146,6 @@ impl Speaky {
                     ),
             )
             .child(text.to_owned())
-            .when(cfg!(target_os = "macos"), |row| {
-                #[cfg(target_os = "macos")]
-                let row = row.child(if self.mac_dictation_access {
-                    "辅助功能：已开通"
-                } else {
-                    "辅助功能：未开通"
-                });
-                row
-            })
             .child(format!(
                 "ASR · {}   /   LLM · {llm}",
                 crate::model_picker::selected_label(&config)

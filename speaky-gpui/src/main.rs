@@ -17,6 +17,8 @@ mod hotkey_capture;
 mod icons;
 #[cfg(target_os = "macos")]
 mod mac_dictation;
+#[cfg(target_os = "macos")]
+mod mac_permissions;
 mod model_picker;
 mod onboarding;
 mod overlay;
@@ -164,7 +166,7 @@ struct Speaky {
     global_hotkey: Option<hotkey::GlobalHotkey>,
     hotkey_status: String,
     #[cfg(target_os = "macos")]
-    mac_dictation_access: bool,
+    permissions: mac_permissions::Permissions,
     status: String,
     result: Option<(history::Target, String)>,
     correction: correction_ui::CorrectionEditor,
@@ -226,7 +228,7 @@ impl Speaky {
             global_hotkey: hotkey,
             hotkey_status,
             #[cfg(target_os = "macos")]
-            mac_dictation_access: mac_dictation::has_access(),
+            permissions: mac_permissions::Permissions::read(),
             status: String::new(),
             result: history::latest(&archive),
             correction: correction_ui::CorrectionEditor::default(),
@@ -1023,15 +1025,10 @@ impl Speaky {
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-        let message = clipboard_notice::MESSAGE;
         #[cfg(target_os = "macos")]
-        let message = if mac_dictation::has_access() {
-            message
-        } else {
-            "缺少辅助功能权限。转写已复制，请手动粘贴。"
-        };
-        self.status = message.into();
-        if let Err(error) = clipboard_notice::notify(cx, message) {
+        self.refresh_permissions(false, cx);
+        self.status = clipboard_notice::MESSAGE.into();
+        if let Err(error) = clipboard_notice::copied(cx) {
             self.status.push_str(&format!("（{error}）"));
         }
     }
@@ -1361,16 +1358,32 @@ impl Speaky {
         } else if !can_record {
             ("模型处理中", ACCENT)
         } else {
+            #[cfg(target_os = "macos")]
+            {
+                let access = self.permissions.mic;
+                (
+                    access.label(),
+                    if access == onboarding::MicAccess::Authorized {
+                        ACCENT
+                    } else {
+                        ERROR
+                    },
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
             ("麦克风待命", ACCENT)
         };
         #[cfg(not(target_os = "macos"))]
-        let external_help = "点目标输入框，按快捷键开始，再按一次结束。";
+        let (external_help, help_color) = ("点目标输入框，按快捷键开始，再按一次结束。", MUTED);
         #[cfg(target_os = "macos")]
-        let external_help = if self.mac_dictation_access {
-            "辅助功能已授权。点目标输入框，按快捷键开始，再按一次结束。"
-        } else {
-            "尚未获辅助功能权限，只能复制，不能自动粘贴。"
-        };
+        let (external_help, help_color) = (
+            self.permissions.external_help(),
+            if self.permissions.accessibility {
+                ACCENT
+            } else {
+                MUTED
+            },
+        );
         let controls = card()
             .p_4()
             .flex()
@@ -1410,7 +1423,7 @@ impl Speaky {
                     ),
             )
             .child(
-                home_command("在其他应用中听写", external_help, MUTED)
+                home_command("在其他应用中听写", external_help, help_color)
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .child(
@@ -1432,14 +1445,6 @@ impl Speaky {
             );
         #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
         let controls = controls.child(self.voice_controls(cx));
-        #[cfg(target_os = "macos")]
-        let controls = controls.when(!self.mac_dictation_access, |controls| {
-            controls.child(
-                button("允许 Speaky 自动粘贴 · 打开辅助功能设置", false)
-                    .id("open-mac-accessibility-settings")
-                    .on_click(|_, _, cx| cx.open_url(mac_dictation::ACCESSIBILITY_SETTINGS)),
-            )
-        });
         let controls = controls.child(
             div()
                 .relative()
@@ -1587,32 +1592,32 @@ impl Speaky {
                     )),
             )
             .child(self.activity());
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_1()
-                    .child(page_heading(
-                        "听写工作台",
-                        "录下语音、查看转写，也能把文字写入其他应用。",
-                    ))
-                    .children(self.tour.mark(Anchor::Workspace))
-                    .when(wide, |header| header.child(self.header_wave.clone())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_4()
-                    .when(!wide, |layout| layout.flex_col())
-                    .child(workspace)
-                    .child(summary),
-            )
+        let home = div().flex().flex_col().gap_4().child(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_1()
+                .child(page_heading(
+                    "听写工作台",
+                    "录下语音、查看转写，也能把文字写入其他应用。",
+                ))
+                .children(self.tour.mark(Anchor::Workspace))
+                .when(wide, |header| header.child(self.header_wave.clone())),
+        );
+        #[cfg(target_os = "macos")]
+        let home = home.when(!self.permissions.accessibility, |page| {
+            page.child(self.accessibility_panel(false, cx))
+        });
+        home.child(
+            div()
+                .flex()
+                .gap_4()
+                .when(!wide, |layout| layout.flex_col())
+                .child(workspace)
+                .child(summary),
+        )
     }
 
     fn home_links(&self, cx: &mut Context<Self>) -> Div {
@@ -2313,6 +2318,20 @@ impl Render for Speaky {
 }
 
 fn main() {
+    // Launch via `open -n ... --args --check-permissions` to query this signed
+    // app's identity, without registering hotkeys or loading audio devices.
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-permissions")) {
+        objc::rc::autoreleasepool(|| {
+            let permissions = mac_permissions::Permissions::read();
+            println!(
+                "{}\n{}",
+                permissions.access_label(),
+                permissions.mic.label()
+            );
+        });
+        return;
+    }
     Application::new().run(|cx: &mut App| {
         #[cfg(windows)]
         let display_id = std::env::var_os("SPEAKY_START_ON_SECONDARY")
@@ -2377,13 +2396,7 @@ fn main() {
                             if entity
                                 .update(cx, |view, cx| {
                                     #[cfg(target_os = "macos")]
-                                    {
-                                        let access = mac_dictation::has_access();
-                                        if view.mac_dictation_access != access {
-                                            view.mac_dictation_access = access;
-                                            cx.notify();
-                                        }
-                                    }
+                                    view.refresh_permissions(false, cx);
                                     #[cfg(any(
                                         target_os = "macos",
                                         all(windows, feature = "windows-hands-free")
@@ -2456,6 +2469,13 @@ fn main() {
                         })
                         .detach();
                         let mut view = Speaky::new(hotkey, hotkey_status, cx);
+                        #[cfg(target_os = "macos")]
+                        cx.observe_window_activation(window, |view, window, cx| {
+                            if window.is_window_active() {
+                                view.refresh_permissions(false, cx);
+                            }
+                        })
+                        .detach();
                         view.show_first_tour(window, cx);
                         #[cfg(any(target_os = "macos", windows))]
                         view.resolve_framework_name(cx);
@@ -2536,8 +2556,6 @@ fn main() {
             ],
         }]);
         cx.activate(true);
-        #[cfg(target_os = "macos")]
-        cx.defer(|_| mac_dictation::request_access());
         #[cfg(windows)]
         let _ = window.update(cx, |view, _, cx| {
             cx.observe_self(|view, cx| view.sync_floating(cx)).detach();

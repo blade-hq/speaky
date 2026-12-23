@@ -21,7 +21,7 @@ use std::{
 const FOCUS_CHANGED: &str = "输入焦点已改变。";
 pub(super) const SECURE: &str = "密码输入框已阻止语音操作。";
 const NO_EDITOR: &str = "转写完成时没有找到可编辑的输入框。";
-const ACCESSIBILITY: &str = "请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Speaky 写入输入框。";
+const ACCESSIBILITY: &str = "本次听写时未获辅助功能权限。";
 const AX_VALUE_CF_RANGE: u32 = 4;
 const AX_VALUE_CG_POINT: u32 = 1;
 const AX_VALUE_CG_SIZE: u32 = 2;
@@ -52,7 +52,7 @@ extern "C" {
     ) -> i32;
 }
 
-pub(super) const ACCESSIBILITY_SETTINGS: &str =
+const ACCESSIBILITY_SETTINGS: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
 pub(super) fn has_access() -> bool {
@@ -67,14 +67,18 @@ pub(super) fn protected_fallback() -> bool {
             }))
 }
 
-pub(super) fn request_access() {
+/// Only a user click should ask the system to list this exact build. A
+/// previous denial can suppress the system prompt, so always open the pane.
+pub(super) fn open_accessibility_settings(cx: &gpui::App) {
+    static PROMPT: std::sync::Once = std::sync::Once::new();
     if !has_access() {
-        unsafe {
+        PROMPT.call_once(|| unsafe {
             let key = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
             let options = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
             AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef());
-        }
+        });
     }
+    cx.open_url(ACCESSIBILITY_SETTINGS);
 }
 
 /// The foreground window's frame uses Quartz coordinates (origin at the top left).
@@ -276,7 +280,7 @@ impl Target {
                     }
                     Verdict::Changed => "剪贴板已更新，已保留新内容。转写结果保存在历史中。".into(),
                     Verdict::Manual => {
-                        if let Err(error) = crate::clipboard_notice::show(cx) {
+                        if let Err(error) = crate::clipboard_notice::copied(cx) {
                             log::warn!("clipboard notice: {error}");
                         }
                         crate::clipboard_notice::MESSAGE.into()

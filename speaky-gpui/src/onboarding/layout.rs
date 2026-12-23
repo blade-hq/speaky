@@ -22,6 +22,8 @@ pub(super) const WELCOME_WIDTH: Pixels = px(496.);
 #[derive(Clone, Copy)]
 pub(crate) enum Anchor {
     Workspace,
+    #[cfg(target_os = "macos")]
+    Permissions,
     Input,
     Shortcut,
     Language,

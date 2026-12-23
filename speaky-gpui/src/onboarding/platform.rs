@@ -55,16 +55,47 @@ mod apple {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum MicAccess {
+        NotDetermined,
+        Restricted,
+        Denied,
+        Authorized,
+        Unknown,
+    }
+
+    impl MicAccess {
+        // This probe never requests permission or starts an audio stream.
+        pub(crate) fn current() -> Self {
+            let status: isize = unsafe {
+                msg_send![class!(AVCaptureDevice), authorizationStatusForMediaType: AVMediaTypeAudio]
+            };
+            match status {
+                0 => Self::NotDetermined,
+                1 => Self::Restricted,
+                2 => Self::Denied,
+                3 => Self::Authorized,
+                _ => Self::Unknown,
+            }
+        }
+
+        pub(crate) fn label(self) -> &'static str {
+            match self {
+                Self::NotDetermined => "麦克风待授权",
+                Self::Restricted => "麦克风访问受限",
+                Self::Denied => "麦克风未授权",
+                Self::Authorized => "麦克风已授权",
+                Self::Unknown => "无法读取麦克风权限",
+            }
+        }
+    }
+
     pub(crate) async fn microphone_permission() -> bool {
-        const NOT_DETERMINED: isize = 0;
-        const AUTHORIZED: isize = 3;
         let response = unsafe {
             let device = class!(AVCaptureDevice);
-            let status: isize =
-                msg_send![device, authorizationStatusForMediaType: AVMediaTypeAudio];
-            match status {
-                AUTHORIZED => return true,
-                NOT_DETERMINED => {
+            match MicAccess::current() {
+                MicAccess::Authorized => return true,
+                MicAccess::NotDetermined => {
                     let (respond, response) = oneshot::channel();
                     let respond = Mutex::new(Some(respond));
                     // The system can invoke this on a background queue. Only send
@@ -85,6 +116,8 @@ mod apple {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use apple::MicAccess;
 #[cfg(target_os = "macos")]
 pub(super) use apple::{microphone_permission, motion_allowed};
 
