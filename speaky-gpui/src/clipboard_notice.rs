@@ -138,7 +138,7 @@ fn display(cx: &mut App, notice: Notice) -> Result<(), String> {
                 ..Default::default()
             },
             |window, cx| {
-                window.set_window_title("Speaky · 剪贴板");
+                window.set_window_title(&format!("{} · 剪贴板", crate::display_name()));
                 #[cfg(windows)]
                 {
                     let drag = std::rc::Rc::new(crate::windows_floating::WindowDrag::new(

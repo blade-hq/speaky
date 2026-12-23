@@ -360,7 +360,7 @@ impl Speaky {
                             .text_color(rgb(0xddf5e6))
                             .text_size(px(18.))
                             .font_weight(FontWeight::BOLD)
-                            .child("Speaky"),
+                            .child(crate::display_name()),
                     ),
             )
             .child(
@@ -382,7 +382,10 @@ impl Speaky {
                     .text_color(rgb(0xc9e1d3))
                     .text_size(px(13.))
                     .line_height(px(20.))
-                    .child("欢迎使用 Speaky，试着录下你的第一句话。"),
+                    .child(format!(
+                        "欢迎使用 {}，试着录下你的第一句话。",
+                        crate::display_name()
+                    )),
             )
             .child(
                 div()
@@ -506,7 +509,7 @@ impl Speaky {
                 Step::Result => self.result_copy(scene),
                 #[cfg(target_os = "macos")]
                 Step::Practice if !self.permissions.accessibility => Copy::new(
-                    Icon::Guide, "辅助功能未授权", "目前听写结束后需要手动粘贴。若想自动输入，请在系统设置中开启 Speaky 的辅助功能。")
+                    Icon::Guide, "辅助功能未授权", "目前听写结束后需要手动粘贴。若想自动输入，请在系统设置中为此应用开启辅助功能。")
                     .tool("打开系统设置", Action::Accessibility),
                 Step::Practice => Copy::new(Icon::Guide, "试一次真实输入", "切到任意应用的输入框，按听写快捷键说一句，再按一次结束。文字会写入停止时的输入框，由你决定发送。完成后返回继续。")
                     .tool("查看或更改快捷键", Action::Shortcut),
@@ -561,7 +564,7 @@ impl Speaky {
                 "麦克风可以使用，接下来选择识别模型。",
             ),
             Microphone::Denied => words.tool("重试", Action::CheckMicrophone).notice(
-                "请在系统设置里允许 Speaky 访问麦克风。",
+                "请在系统设置里允许此应用访问麦克风。",
                 true,
                 privacy,
             ),

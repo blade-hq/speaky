@@ -932,6 +932,10 @@ impl Speaky {
     fn microphone_permission_row(&self, cx: &mut Context<Self>) -> Div {
         use crate::onboarding::MicAccess;
         let access = self.permissions.mic;
+        let mic_hint = format!(
+            "请在「隐私与安全性 → 麦克风」中检查「{}」的开关。",
+            crate::display_name()
+        );
         let (hint, control) = match access {
             MicAccess::Authorized => (
                 "可用于录音和听写。",
@@ -947,7 +951,7 @@ impl Speaky {
             ),
             MicAccess::Restricted => ("麦克风受系统限制，请检查设备管理设置。", div()),
             MicAccess::Denied | MicAccess::Unknown => (
-                "请在「隐私与安全性 → 麦克风」中检查 Speaky 的开关。",
+                mic_hint.as_str(),
                 div().child(
                     button("打开麦克风设置", false)
                         .id("open-mac-microphone-settings")

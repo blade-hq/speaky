@@ -79,6 +79,28 @@ fn application_path(executable: &Path) -> &Path {
         .unwrap_or(executable)
 }
 
+fn bundle_name(executable: &Path) -> Option<&str> {
+    let bundle = application_path(executable);
+    if bundle == executable {
+        return None;
+    }
+    bundle.file_stem()?.to_str()
+}
+
+// A local trial can have a different Finder name while keeping the same
+// signed identifier and data directory across updates.
+pub(super) fn display_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .as_deref()
+            .and_then(bundle_name)
+            .unwrap_or("Speaky")
+            .to_owned()
+    })
+}
+
 impl Speaky {
     pub(super) fn refresh_permissions(&mut self, manual: bool, cx: &mut Context<Self>) {
         let next = Permissions::read();
@@ -130,7 +152,7 @@ impl Speaky {
             .and_then(|name| name.to_str())
             .unwrap_or("Speaky");
         let message = if granted {
-            "听写结束后，Speaky 可以将文字粘贴到其他应用。".to_owned()
+            format!("听写结束后，{name} 可以将文字粘贴到其他应用。")
         } else if settings {
             format!("系统设置 → 隐私与安全性 → 辅助功能，开启「{name}」。")
         } else {
@@ -351,12 +373,18 @@ mod tests {
 
     #[test]
     fn the_settings_hint_identifies_the_running_build() {
-        let path = Path::new("/Applications/Speaky P0.app/Contents/MacOS/Speaky P0");
+        let path = Path::new("/Applications/Speaky P1.app/Contents/MacOS/speaky-gpui");
         assert_eq!(
             application_path(path),
-            Path::new("/Applications/Speaky P0.app")
+            Path::new("/Applications/Speaky P1.app")
+        );
+        assert_eq!(bundle_name(path), Some("Speaky P1"));
+        assert_eq!(
+            bundle_name(Path::new("/Applications/Speaky.app/Contents/MacOS/Speaky")),
+            Some("Speaky")
         );
         let cli = Path::new("/work/target/debug/speaky-gpui");
         assert_eq!(application_path(cli), cli);
+        assert_eq!(bundle_name(cli), None);
     }
 }

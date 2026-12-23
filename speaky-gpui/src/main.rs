@@ -42,6 +42,8 @@ use gpui::{
     Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
 };
 use icons::Icon;
+#[cfg(target_os = "macos")]
+use mac_permissions::display_name;
 use onboarding::{Anchor, Step};
 #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
 use speaky_core::speaker::RecordingTask;
@@ -69,6 +71,11 @@ const ACCENT: u32 = 0x285848;
 const ACCENT_INK: u32 = 0xffffff;
 const SELECTION: u32 = 0xdcebe1;
 const ERROR: u32 = 0x973a30;
+
+#[cfg(not(target_os = "macos"))]
+fn display_name() -> &'static str {
+    "Speaky"
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -1173,7 +1180,7 @@ fn page_heading(title: &'static str, description: &'static str) -> Div {
         .child(div().text_color(rgb(MUTED)).child(description))
 }
 
-fn home_command(title: &'static str, description: &str, color: u32) -> Div {
+fn home_command(title: impl Into<gpui::SharedString>, description: &str, color: u32) -> Div {
     div()
         .flex()
         .items_center()
@@ -1184,7 +1191,7 @@ fn home_command(title: &'static str, description: &str, color: u32) -> Div {
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title.into()))
                 .child(
                     div()
                         .text_size(px(12.))
@@ -1384,12 +1391,13 @@ impl Speaky {
                 MUTED
             },
         );
+        let record_title = format!("在 {} 里录音", display_name());
         let controls = card()
             .p_4()
             .flex()
             .flex_col()
             .child(
-                home_command("在 Speaky 里录音", record_state, state_color)
+                home_command(record_title, record_state, state_color)
                     .relative()
                     .children(self.tour.mark(Anchor::Record))
                     .child(
@@ -2176,10 +2184,10 @@ impl Render for Speaky {
                             .items_center()
                             .px_1()
                             .gap_2()
-                            .text_size(px(19.))
+                            .text_size(px(if display_name() == "Speaky" { 19. } else { 17. }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(studio_ui::mark())
-                            .child("Speaky")
+                            .child(div().min_w(px(0.)).truncate().child(display_name()))
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.start_window_move();
                             }),
@@ -2375,7 +2383,7 @@ fn main() {
                         WindowBackgroundAppearance::Blurred
                     },
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Speaky".into()),
+                        title: Some(display_name().into()),
                         appears_transparent: cfg!(any(windows, target_os = "macos")),
                         traffic_light_position: cfg!(target_os = "macos")
                             .then(|| point(px(18.), px(18.))),
@@ -2566,10 +2574,10 @@ fn main() {
             KeyBinding::new("escape", DismissGuide, Some("SpeakyGuide")),
         ]);
         cx.set_menus(vec![Menu {
-            name: "Speaky".into(),
+            name: display_name().into(),
             items: vec![
                 MenuItem::action("设置…", OpenSettings),
-                MenuItem::action("退出 Speaky", Quit),
+                MenuItem::action(format!("退出 {}", display_name()), Quit),
             ],
         }]);
         cx.activate(true);
