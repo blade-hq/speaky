@@ -169,6 +169,35 @@ impl StopFocus {
     }
 }
 
+/// Suppress voice activation and clipboard fallback on a known password
+/// field. Delivery independently rechecks writability and focus.
+#[cfg(feature = "windows-hands-free")]
+pub fn password_focused() -> bool {
+    let Some(focus) = Focus::current() else {
+        return false;
+    };
+    if focus.is_native_edit() {
+        return (unsafe { GetWindowLongW(focus.control as HWND, GWL_STYLE) & ES_PASSWORD != 0 })
+            || focus
+                .message(EM_GETPASSWORDCHAR, 0, 0)
+                .is_ok_and(|c| c != 0);
+    }
+    let _com = ComApartment::enter();
+    unsafe {
+        let client: windows::core::Result<IUIAutomation> =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER);
+        let Ok(client) = client else { return false };
+        if let Ok(options) = client.cast::<IUIAutomation2>() {
+            let _ = options.SetConnectionTimeout(150);
+            let _ = options.SetTransactionTimeout(150);
+        }
+        client
+            .GetFocusedElement()
+            .and_then(|field| field.CurrentIsPassword())
+            .is_ok_and(|flag| flag.as_bool())
+    }
+}
+
 pub fn copy_fallback(text: &str) -> Result<(), String> {
     clipboard::copy_text(text)
 }

@@ -31,3 +31,105 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config libssl-dev
       - run: cargo test -p speaky-core --locked
       - run: cargo test -p speaky-core --no-default-features --locked
+
+  windows-voice:
+    name: Windows voice models and portable package
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The native crate trusts the existence of its lib directory. A cache
+      # hit can leave that directory in place without the import libraries.
+      - name: Restage native voice libraries on cached builds
+        shell: pwsh
+        run: |
+          $cache = Join-Path $PWD 'target/sherpa-onnx-prebuilt'
+          if (Test-Path -LiteralPath $cache) {
+              $files = Get-ChildItem -LiteralPath $cache -Recurse -File
+              Write-Host "Cached Sherpa files: $($files.Name -join ', ')"
+              Move-Item -LiteralPath $cache -Destination "$env:RUNNER_TEMP/previous-sherpa-cache"
+          }
+          cargo clean --release --locked -p sherpa-onnx-sys
+      - name: Build the optional desktop client with the Windows SDK
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" |
+              Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'Windows SDK fxc.exe is required.' }
+          $env:GPUI_FXC_PATH = $fxc.FullName
+          "GPUI_FXC_PATH=$env:GPUI_FXC_PATH" >> $env:GITHUB_ENV
+          cargo build --release --locked -p speaky-gpui --features windows-hands-free
+      - name: Compile Windows core tests
+        shell: pwsh
+        run: |
+          "$PWD\target\release" >> $env:GITHUB_PATH
+          "SPEAKY_CONFIG_DIR=$env:RUNNER_TEMP\speaky-test-user" >> $env:GITHUB_ENV
+          $events = cargo test --release --locked -p speaky-core --features windows-hands-free,local-packs --lib --no-run --message-format=json-render-diagnostics
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Different Cargo versions put test binaries in different directories.
+          $binary = @($events | ConvertFrom-Json | Where-Object {
+              $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'speaky_core' -and $_.profile.test -and $_.executable
+          } | ForEach-Object { $_.executable })
+          if ($binary.Count -ne 1 -or !(Test-Path -LiteralPath $binary[0] -PathType Leaf)) {
+              throw 'Expected one speaky-core test executable'
+          }
+          "VOICE_TEST_EXE=$($binary[0])" >> $env:GITHUB_ENV
+          "VOICE_TEST_MODELS=$env:RUNNER_TEMP\public-models" >> $env:GITHUB_ENV
+      - name: Run Windows core tests
+        timeout-minutes: 6
+        shell: pwsh
+        run: cargo test --release --locked -p speaky-core --features windows-hands-free,local-packs --lib -- --test-threads=1
+      - name: Exercise default-microphone reconnect and cancellation
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          cargo test --release --locked -p speaky-gpui --features windows-hands-free --bin speaky-gpui hands_free::tests::
+      - name: Install public keyword and speaker models
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          ./scripts/install-voice.ps1 -Destination $env:VOICE_TEST_MODELS
+      - name: Check portable packaging and enrollment exclusion
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $models = $env:VOICE_TEST_MODELS
+          Set-Content -LiteralPath "$models/speaker/campplus-v1.json" -Value 'test-private-file'
+          $zip = Join-Path $env:RUNNER_TEMP 'windows-smoke.zip'
+          ./scripts/package-windows.ps1 -Executable target/release/speaky-gpui.exe -VoiceModels $models -Output $zip
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+              $names = $archive.Entries.FullName
+              if ($names -match 'campplus-v1.json|config.yaml|drafts/') { throw 'Private file in archive' }
+              if (@($names -like 'voice-models/*').Count -ne 5) { throw 'Missing portable models' }
+              foreach ($name in @('speaky-gpui.exe','sherpa-onnx-c-api.dll','onnxruntime.dll','onnxruntime_providers_shared.dll')) {
+                  if ($name -notin $names) { throw "Missing $name" }
+              }
+          } finally { $archive.Dispose() }
+      - name: Verify native libraries and models inside the extracted package
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          # Running in Cargo's output directory with PATH set can pick up an
+          # incompatible system onnxruntime.dll. Check the package users run.
+          & $env:VOICE_TEST_EXE windows_voice_runtime_paths --ignored --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $unpacked = Join-Path $env:RUNNER_TEMP 'Speaky portable test'
+          [IO.Compression.ZipFile]::ExtractToDirectory("$env:RUNNER_TEMP/windows-smoke.zip", $unpacked)
+          $probe = Join-Path $unpacked 'model-test.exe'
+          Copy-Item -LiteralPath $env:VOICE_TEST_EXE -Destination $probe
+          & $probe windows_voice_runtime_paths --ignored --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $probe bundled_voice_model --ignored --nocapture
+          if ($LASTEXITCODE) {
+              $failure = $LASTEXITCODE
+              # Report each model independently when concurrent loading fails.
+              & $probe speaker::tests::bundled_voice_model --ignored --nocapture
+              & $probe hands_free::tests::bundled_voice_model --ignored --nocapture
+              exit $failure
+          }

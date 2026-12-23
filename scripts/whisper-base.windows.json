@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "whisper-base-managed",
+  "name": "Whisper Base",
+  "os": "windows",
+  "arch": "x86_64",
+  "model_id": "whisper-base",
+  "command": [
+    "{whisper_runtime}", "--model", "ggml-base.bin",
+    "--host", "{host}", "--port", "{port}",
+    "--language", "auto", "--inference-path", "/v1/audio/transcriptions"
+  ]
+}

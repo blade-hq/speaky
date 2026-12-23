@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+mod profile;
 use super::{
     audio::AudioRecorder, button, config::Config, drafts, hotkey, onboarding::Anchor, page_heading,
     Page, Speaky, BORDER, MUTED, SURFACE,
@@ -58,6 +60,8 @@ enum ServiceCheck {
 
 #[derive(Default)]
 pub struct SettingsPage {
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+    profile: profile::Profile,
     config: Option<Config>,
     devices: Vec<(u32, String)>,
     picker: Option<Picker>,
@@ -569,6 +573,8 @@ impl Speaky {
                 self.organizer_enabled = config.llm.enabled;
                 self.organizer_learning = config.llm.learns_preferences();
                 self.settings.config = Some(config);
+                #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+                self.select_profile_device(AudioRecorder::default_input_name());
             }
             Err(_) => {
                 self.organizer_enabled = false;
@@ -922,11 +928,51 @@ impl Speaky {
         cx.notify();
     }
 
+    #[cfg(target_os = "macos")]
+    fn microphone_permission_row(&self, cx: &mut Context<Self>) -> Div {
+        use crate::onboarding::MicAccess;
+        let access = self.permissions.mic;
+        let mic_hint = format!(
+            "请在「隐私与安全性 → 麦克风」中检查「{}」的开关。",
+            crate::display_name()
+        );
+        let (hint, control) = match access {
+            MicAccess::Authorized => (
+                "可用于录音和听写。",
+                div().child(crate::Icon::Check.render(crate::ACCENT)),
+            ),
+            MicAccess::NotDetermined => (
+                "首次录音前，请允许访问麦克风。",
+                div().child(
+                    button("允许并测试", false)
+                        .id("request-mac-mic")
+                        .on_click(cx.listener(|view, _, _, cx| view.test_microphone(cx))),
+                ),
+            ),
+            MicAccess::Restricted => ("麦克风受系统限制，请检查设备管理设置。", div()),
+            MicAccess::Denied | MicAccess::Unknown => (
+                mic_hint.as_str(),
+                div().child(
+                    button("打开麦克风设置", false)
+                        .id("open-mac-microphone-settings")
+                        .on_click(|_, _, cx| cx.open_url(crate::onboarding::MIC_SETTINGS)),
+                ),
+            ),
+        };
+        setting_row(access.label(), Some(hint), control)
+    }
+
     pub(crate) fn settings_page(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.recording.is_some() || self.transcribing || self.recognition_model_busy();
         let head = page_heading("设置", "调整麦克风、快捷键、识别服务和语音整理。")
             .when(busy, |head| head.child(detail("录音和转写结束后可修改。")));
         let body = div().flex().flex_col().gap_4().child(head);
+        #[cfg(target_os = "macos")]
+        let body = body.child(
+            self.accessibility_panel(true, cx)
+                .relative()
+                .children(self.tour.mark(Anchor::Permissions)),
+        );
         let Some(config) = &self.settings.config else {
             return body.child(
                 div()
@@ -978,6 +1024,10 @@ impl Speaky {
         let capture = section(
             "录音",
             [
+                #[cfg(target_os = "macos")]
+                self.microphone_permission_row(cx)
+                    .border_b_1()
+                    .border_color(rgb(BORDER)),
                 self.shortcut_row(shortcut, busy, cx)
                     .relative()
                     .children(self.tour.mark(Anchor::Shortcut)),
@@ -1199,9 +1249,10 @@ impl Speaky {
                 }),
             ],
         );
-        body.child(capture)
-            .child(self.input_status(cx))
-            .child(recognition)
+        let body = body.child(capture).child(self.input_status(cx));
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+        let body = body.child(self.profile_section(busy, cx));
+        body.child(recognition)
             .child(self.organizer_section(config, busy, cx))
     }
 

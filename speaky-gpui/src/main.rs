@@ -9,12 +9,16 @@ mod correction_ui;
 mod diagnostics;
 #[cfg(windows)]
 mod floating_control;
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+mod hands_free;
 mod header_wave;
 #[cfg(windows)]
 mod hotkey_capture;
 mod icons;
 #[cfg(target_os = "macos")]
 mod mac_dictation;
+#[cfg(target_os = "macos")]
+mod mac_permissions;
 mod model_picker;
 mod onboarding;
 mod overlay;
@@ -38,7 +42,11 @@ use gpui::{
     Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
 };
 use icons::Icon;
+#[cfg(target_os = "macos")]
+use mac_permissions::display_name;
 use onboarding::{Anchor, Step};
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+use speaky_core::speaker::RecordingTask;
 use speaky_core::{
     audio, config, drafts, engines, history, hotkey, model_packs, pipeline, playback, polish,
     polish_benchmark, polish_preferences,
@@ -63,6 +71,11 @@ const ACCENT: u32 = 0x285848;
 const ACCENT_INK: u32 = 0xffffff;
 const SELECTION: u32 = 0xdcebe1;
 const ERROR: u32 = 0x973a30;
+
+#[cfg(not(target_os = "macos"))]
+fn display_name() -> &'static str {
+    "Speaky"
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -97,6 +110,14 @@ struct Recording {
 
 impl Recording {
     fn caption(&self) -> Option<&str> {
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+        if let RecordingDestination::Profile(task, _, _) = self.destination {
+            return Some(match task {
+                RecordingTask::Test => "声纹测试 · 8 秒后自动结束",
+                RecordingTask::Enroll => "本地声纹登记 · 32 秒后自动结束",
+                RecordingTask::Calibrate => "麦克风校准 · 32 秒后自动结束",
+            });
+        }
         if !self.preview_enabled {
             return None;
         }
@@ -113,6 +134,10 @@ enum RecordingDestination {
     External(Option<dictation_target::DictationTarget>),
     #[cfg(target_os = "macos")]
     MacExternal,
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+    Voice(Box<speaky_core::hands_free::Turn>),
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+    Profile(RecordingTask, Option<String>, Instant),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,6 +145,8 @@ enum RecordingStart {
     Button,
     Desktop,
     Resume,
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+    Profile(RecordingTask),
 }
 
 struct PendingSave {
@@ -130,6 +157,10 @@ struct PendingSave {
 }
 
 struct Speaky {
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+    voice: hands_free::Voice,
+    #[cfg(target_os = "macos")]
+    separating: bool,
     recording: Option<Recording>,
     starting: bool,
     stop_after_start: Option<bool>,
@@ -142,7 +173,7 @@ struct Speaky {
     global_hotkey: Option<hotkey::GlobalHotkey>,
     hotkey_status: String,
     #[cfg(target_os = "macos")]
-    mac_dictation_access: bool,
+    permissions: mac_permissions::Permissions,
     status: String,
     result: Option<(history::Target, String)>,
     correction: correction_ui::CorrectionEditor,
@@ -188,6 +219,10 @@ impl Speaky {
         let organizer = config.unwrap_or_default().llm;
         let archive = drafts::list();
         Self {
+            #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+            voice: Default::default(),
+            #[cfg(target_os = "macos")]
+            separating: false,
             recording: None,
             starting: false,
             stop_after_start: None,
@@ -200,7 +235,7 @@ impl Speaky {
             global_hotkey: hotkey,
             hotkey_status,
             #[cfg(target_os = "macos")]
-            mac_dictation_access: mac_dictation::has_access(),
+            permissions: mac_permissions::Permissions::read(),
             status: String::new(),
             result: history::latest(&archive),
             correction: correction_ui::CorrectionEditor::default(),
@@ -258,6 +293,10 @@ impl Speaky {
     }
 
     fn cancel_recording(&mut self, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+        {
+            self.voice.pause();
+        }
         self.finish_recording(true, cx);
     }
 
@@ -311,10 +350,17 @@ impl Speaky {
         #[cfg(target_os = "macos")]
         if !cancelled
             && self.mac_delivery.is_none()
-            && matches!(recording.destination, RecordingDestination::MacExternal)
+            && matches!(
+                recording.destination,
+                RecordingDestination::MacExternal | RecordingDestination::Voice(_)
+            )
         {
             self.mac_delivery = Some(mac_dictation::Target::capture());
         }
+        #[cfg(all(windows, feature = "windows-hands-free"))]
+        let cancelled = cancelled
+            || (matches!(recording.destination, RecordingDestination::Voice(_))
+                && !self.voice.capture_stop());
         if cancelled {
             recording.destination = RecordingDestination::Archive;
             self.finalizing_preview.clear();
@@ -334,6 +380,9 @@ impl Speaky {
             let transcribe_after_save = !cancelled
                 && (recording.preview_enabled
                     || !matches!(recording.destination, RecordingDestination::Archive));
+            #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+            let transcribe_after_save = transcribe_after_save
+                && !matches!(recording.destination, RecordingDestination::Profile(..));
             if recording.preview_enabled && !cancelled {
                 self.finalizing_preview = recording.preview.text;
             }
@@ -364,6 +413,13 @@ impl Speaky {
                 } else {
                     String::new()
                 };
+                #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+                if let RecordingDestination::Profile(task, device, _) = pending.destination {
+                    if !silent {
+                        self.process_profile(task, device, pending.audio, cx);
+                    }
+                    return;
+                }
                 if !silent && pending.transcribe_after_save {
                     if self.tour.at(Step::Record)
                         && self.page == Page::Home
@@ -396,6 +452,8 @@ impl Speaky {
         {
             self.mac_delivery_generation = uuid::Uuid::new_v4();
         }
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+        self.voice.pause();
         self.model_picker.close();
         // Capture the editor for live previews while the microphone opens.
         #[cfg(windows)]
@@ -452,11 +510,31 @@ impl Speaky {
                         view.stop_playback();
                         view.finalizing_preview.clear();
                         view.transcript_scroll.set_offset(point(px(0.), px(0.)));
+                        #[cfg(any(
+                            target_os = "macos",
+                            all(windows, feature = "windows-hands-free")
+                        ))]
+                        let (destination, preview_enabled) = match source {
+                            RecordingStart::Profile(task) => (
+                                RecordingDestination::Profile(
+                                    task,
+                                    recorder.input_name(),
+                                    Instant::now(),
+                                ),
+                                false,
+                            ),
+                            _ => (destination, true),
+                        };
+                        #[cfg(not(any(
+                            target_os = "macos",
+                            all(windows, feature = "windows-hands-free")
+                        )))]
+                        let preview_enabled = true;
                         view.recording = Some(Recording {
                             recorder,
                             draft,
                             destination,
-                            preview_enabled: true,
+                            preview_enabled,
                             preview_pending: None,
                             preview,
                             generation: uuid::Uuid::new_v4(),
@@ -509,7 +587,7 @@ impl Speaky {
         match overlay::RecordingOverlay::open(
             cx,
             show_controls,
-            recording.preview_enabled,
+            recording.caption().is_some(),
             move |cx| {
                 let _ = finish.update(cx, Speaky::stop_recording);
             },
@@ -656,6 +734,8 @@ impl Speaky {
         {
             let issue = match &recording.destination {
                 RecordingDestination::Archive => None,
+                #[cfg(feature = "windows-hands-free")]
+                RecordingDestination::Voice(_) | RecordingDestination::Profile(..) => None,
                 RecordingDestination::External(None) => {
                     Some("开始时未找到输入框。结束后会尝试写入当前输入框。".into())
                 }
@@ -665,6 +745,10 @@ impl Speaky {
                 recording.delivery_issue = issue;
                 cx.notify();
             }
+        }
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+        if matches!(&recording.destination,RecordingDestination::Voice(turn) if turn.live()) {
+            return;
         }
         if !recording.preview_enabled
             || recording.preview_pending.is_some()
@@ -840,6 +924,15 @@ impl Speaky {
         {
             return;
         }
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+        if matches!(destination, RecordingDestination::Profile(..)) {
+            return;
+        }
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+        if let RecordingDestination::Voice(turn) = destination {
+            self.complete_voice(*turn, draft, cx);
+            return;
+        }
         #[cfg(target_os = "macos")]
         let mac_delivery_generation = {
             self.mac_delivery_generation = uuid::Uuid::new_v4();
@@ -860,8 +953,10 @@ impl Speaky {
             let transcript = pipeline::transcribe_saved(&config, &draft)
                 .map_err(|error| format!("{error}\n录音已保存至 {}", draft.display()))?;
             let text = transcript.text;
-            let mut status = transcript.notice;
-            let mut fallback = false;
+            #[cfg(windows)]
+            let (mut status, mut fallback) = (transcript.notice, false);
+            #[cfg(not(windows))]
+            let (status, fallback) = (transcript.notice, false);
             #[cfg(windows)]
             if let RecordingDestination::External(target) = destination {
                 match target
@@ -902,15 +997,15 @@ impl Speaky {
                                     match target.insert(&text, mac_delivery_generation, cx) {
                                         Ok(notice) => status.push_str(notice),
                                         Err(error) => {
+                                            fallback = error != mac_dictation::SECURE;
                                             status.push_str(&error);
-                                            fallback = true;
                                         }
                                     }
                                 }
                                 Ok(None) => fallback = true,
                                 Err(error) => {
+                                    fallback = error != mac_dictation::SECURE;
                                     status.push_str(&error);
-                                    fallback = true;
                                 }
                             }
                         }
@@ -931,11 +1026,41 @@ impl Speaky {
     }
 
     fn clipboard_fallback(&mut self, text: &str, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if mac_dictation::protected_fallback() {
+            self.status = "锁屏或密码框已阻止复制，转写保留在历史中。".into();
+            return;
+        }
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        #[cfg(target_os = "macos")]
+        self.refresh_permissions(false, cx);
         self.status = clipboard_notice::MESSAGE.into();
-        if let Err(error) = clipboard_notice::show(cx) {
+        if let Err(error) = clipboard_notice::copied(cx) {
             self.status.push_str(&format!("（{error}）"));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn extract_speaker(&mut self, draft: PathBuf, cx: &mut Context<Self>) {
+        if self.separating || self.recording.is_some() || self.transcribing {
+            return;
+        }
+        self.separating = true;
+        let task = cx.background_spawn(async move { speaky_core::separation::extract(&draft) });
+        cx.spawn(async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update(cx, |view, cx| {
+                view.separating = false;
+                view.archive = drafts::list();
+                view.status = match result {
+                    Ok(_) => "已生成声纹副本。请先试听，确认后再转写。".into(),
+                    Err(error) => error,
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn compare_recording(&mut self, draft: PathBuf, cx: &mut Context<Self>) {
@@ -1055,7 +1180,7 @@ fn page_heading(title: &'static str, description: &'static str) -> Div {
         .child(div().text_color(rgb(MUTED)).child(description))
 }
 
-fn home_command(title: &'static str, description: &str, color: u32) -> Div {
+fn home_command(title: impl Into<gpui::SharedString>, description: &str, color: u32) -> Div {
     div()
         .flex()
         .items_center()
@@ -1066,7 +1191,7 @@ fn home_command(title: &'static str, description: &str, color: u32) -> Div {
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title.into()))
                 .child(
                     div()
                         .text_size(px(12.))
@@ -1240,22 +1365,39 @@ impl Speaky {
         } else if !can_record {
             ("模型处理中", ACCENT)
         } else {
+            #[cfg(target_os = "macos")]
+            {
+                let access = self.permissions.mic;
+                (
+                    access.label(),
+                    if access == onboarding::MicAccess::Authorized {
+                        ACCENT
+                    } else {
+                        ERROR
+                    },
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
             ("麦克风待命", ACCENT)
         };
         #[cfg(not(target_os = "macos"))]
-        let external_help = "点目标输入框，按快捷键开始，再按一次结束。";
+        let (external_help, help_color) = ("点目标输入框，按快捷键开始，再按一次结束。", MUTED);
         #[cfg(target_os = "macos")]
-        let external_help = if self.mac_dictation_access {
-            "辅助功能已授权。点目标输入框，按快捷键开始，再按一次结束。"
-        } else {
-            "当前 Speaky 尚未获得辅助功能权限。"
-        };
+        let (external_help, help_color) = (
+            self.permissions.external_help(),
+            if self.permissions.accessibility {
+                ACCENT
+            } else {
+                MUTED
+            },
+        );
+        let record_title = format!("在 {} 里录音", display_name());
         let controls = card()
             .p_4()
             .flex()
             .flex_col()
             .child(
-                home_command("在 Speaky 里录音", record_state, state_color)
+                home_command(record_title, record_state, state_color)
                     .relative()
                     .children(self.tour.mark(Anchor::Record))
                     .child(
@@ -1289,7 +1431,7 @@ impl Speaky {
                     ),
             )
             .child(
-                home_command("在其他应用中听写", external_help, MUTED)
+                home_command("在其他应用中听写", external_help, help_color)
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .child(
@@ -1309,14 +1451,8 @@ impl Speaky {
                             )),
                     ),
             );
-        #[cfg(target_os = "macos")]
-        let controls = controls.when(!self.mac_dictation_access, |controls| {
-            controls.child(
-                button("打开辅助功能设置", false)
-                    .id("open-mac-accessibility-settings")
-                    .on_click(|_, _, cx| cx.open_url(mac_dictation::ACCESSIBILITY_SETTINGS)),
-            )
-        });
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+        let controls = controls.child(self.voice_controls(cx));
         let controls = controls.child(
             div()
                 .relative()
@@ -1464,32 +1600,30 @@ impl Speaky {
                     )),
             )
             .child(self.activity());
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_1()
-                    .child(page_heading(
-                        "听写工作台",
-                        "录下语音、查看转写，也能把文字写入其他应用。",
-                    ))
-                    .children(self.tour.mark(Anchor::Workspace))
-                    .when(wide, |header| header.child(self.header_wave.clone())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_4()
-                    .when(!wide, |layout| layout.flex_col())
-                    .child(workspace)
-                    .child(summary),
-            )
+        let home = div().flex().flex_col().gap_4().child(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_1()
+                .child(page_heading(
+                    "听写工作台",
+                    "录下语音、查看转写，也能把文字写入其他应用。",
+                ))
+                .children(self.tour.mark(Anchor::Workspace))
+                .when(wide, |header| header.child(self.header_wave.clone())),
+        );
+        #[cfg(target_os = "macos")]
+        let home = home.child(self.accessibility_panel(false, cx));
+        home.child(
+            div()
+                .flex()
+                .gap_4()
+                .when(!wide, |layout| layout.flex_col())
+                .child(workspace)
+                .child(summary),
+        )
     }
 
     fn home_links(&self, cx: &mut Context<Self>) -> Div {
@@ -1561,6 +1695,17 @@ impl Speaky {
 
     fn history_page(&self, cx: &mut Context<Self>) -> Div {
         let older_text = history::standalone(&self.archive);
+        #[cfg(target_os = "macos")]
+        let can_extract = !self.separating
+            && self.recording.is_none()
+            && !self.transcribing
+            && speaky_core::separation::available();
+        #[cfg(target_os = "macos")]
+        let notice = self
+            .separating
+            .then(|| settings::detail("正在本机分离人声，完成后将新增一条声纹副本…"));
+        #[cfg(not(target_os = "macos"))]
+        let notice: Option<Div> = None;
         div()
             .flex()
             .flex_col()
@@ -1577,6 +1722,7 @@ impl Speaky {
                     .child(self.model_picker_button(cx)),
             )
             .children(self.model_picker_panel(cx))
+            .children(notice)
             .when(self.transcribing, |body| {
                 body.child(div().text_color(rgb(MUTED)).child("正在转写…"))
             })
@@ -1622,6 +1768,18 @@ impl Speaky {
                         .bg(rgb(SURFACE))
                         .children(self.archive.iter().enumerate().map(|(index, entry)| {
                             let play = entry.path.clone();
+                            let extracted = entry.path.to_string_lossy().ends_with(".speaker.wav");
+                            #[cfg(target_os = "macos")]
+                            let extract_button = (can_extract && !extracted).then(|| {
+                                let source = entry.path.clone();
+                                button("提取我的声音", false)
+                                    .id(("separate", index))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.extract_speaker(source.clone(), cx);
+                                    }))
+                            });
+                            #[cfg(not(target_os = "macos"))]
+                            let extract_button: Option<Div> = None;
                             let retry = entry.path.clone();
                             let resume = entry.path.clone();
                             let reveal = entry.path.clone();
@@ -1657,7 +1815,13 @@ impl Speaky {
                                         .min_w(px(0.))
                                         .pt(px(4.))
                                         .when(text.is_none(), |body| body.text_color(rgb(MUTED)))
+                                        .when(extracted, |body| {
+                                            body.child(settings::detail(
+                                                "声纹副本 · 可能漏字，请试听",
+                                            ))
+                                        })
                                         .child(text.clone().unwrap_or_else(|| label.into()))
+                                        .children(extract_button)
                                         .when_some(entry.recognizer.clone(), |body, recognizer| {
                                             body.child(settings::detail(recognizer))
                                         })
@@ -2020,10 +2184,10 @@ impl Render for Speaky {
                             .items_center()
                             .px_1()
                             .gap_2()
-                            .text_size(px(19.))
+                            .text_size(px(if display_name() == "Speaky" { 19. } else { 17. }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(studio_ui::mark())
-                            .child("Speaky")
+                            .child(div().min_w(px(0.)).truncate().child(display_name()))
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.start_window_move();
                             }),
@@ -2160,6 +2324,39 @@ impl Render for Speaky {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-target")) {
+        objc::rc::autoreleasepool(|| {
+            let result = if mac_dictation::locked() {
+                "屏幕已锁定。".to_owned()
+            } else {
+                match mac_dictation::Target::capture() {
+                    Ok(Some(target)) => target
+                        .require_current()
+                        .map(|_| "已找到并复核前台输入目标。".to_owned())
+                        .unwrap_or_else(|error| error),
+                    Ok(None) => "请先聚焦其他应用的输入框。".to_owned(),
+                    Err(error) => error,
+                }
+            };
+            println!("{result}");
+        });
+        return;
+    }
+    // Launch via `open -n ... --args --check-permissions` to query this signed
+    // app's identity, without registering hotkeys or loading audio devices.
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-permissions")) {
+        objc::rc::autoreleasepool(|| {
+            let permissions = mac_permissions::Permissions::read();
+            println!(
+                "{}\n{}",
+                permissions.access_label(),
+                permissions.mic.label()
+            );
+        });
+        return;
+    }
     Application::new().run(|cx: &mut App| {
         #[cfg(windows)]
         let display_id = std::env::var_os("SPEAKY_START_ON_SECONDARY")
@@ -2186,7 +2383,7 @@ fn main() {
                         WindowBackgroundAppearance::Blurred
                     },
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Speaky".into()),
+                        title: Some(display_name().into()),
                         appears_transparent: cfg!(any(windows, target_os = "macos")),
                         traffic_light_position: cfg!(target_os = "macos")
                             .then(|| point(px(18.), px(18.))),
@@ -2224,13 +2421,12 @@ fn main() {
                             if entity
                                 .update(cx, |view, cx| {
                                     #[cfg(target_os = "macos")]
-                                    {
-                                        let access = mac_dictation::has_access();
-                                        if view.mac_dictation_access != access {
-                                            view.mac_dictation_access = access;
-                                            cx.notify();
-                                        }
-                                    }
+                                    view.refresh_permissions(false, cx);
+                                    #[cfg(any(
+                                        target_os = "macos",
+                                        all(windows, feature = "windows-hands-free")
+                                    ))]
+                                    view.refresh_default_input(cx);
                                     view.checkpoint(cx);
                                 })
                                 .is_err()
@@ -2245,6 +2441,16 @@ fn main() {
                             if entity
                                 .update(cx, |view, cx| {
                                     view.poll_preview(cx);
+                                    #[cfg(any(
+                                        target_os = "macos",
+                                        all(windows, feature = "windows-hands-free")
+                                    ))]
+                                    view.poll_profile(cx);
+                                    #[cfg(any(
+                                        target_os = "macos",
+                                        all(windows, feature = "windows-hands-free")
+                                    ))]
+                                    view.poll_voice(cx);
                                     if view.diagnostics.checking {
                                         cx.notify();
                                     }
@@ -2288,6 +2494,13 @@ fn main() {
                         })
                         .detach();
                         let mut view = Speaky::new(hotkey, hotkey_status, cx);
+                        #[cfg(target_os = "macos")]
+                        cx.observe_window_activation(window, |view, window, cx| {
+                            if window.is_window_active() {
+                                view.refresh_permissions(false, cx);
+                            }
+                        })
+                        .detach();
                         view.show_first_tour(window, cx);
                         #[cfg(any(target_os = "macos", windows))]
                         view.resolve_framework_name(cx);
@@ -2361,15 +2574,13 @@ fn main() {
             KeyBinding::new("escape", DismissGuide, Some("SpeakyGuide")),
         ]);
         cx.set_menus(vec![Menu {
-            name: "Speaky".into(),
+            name: display_name().into(),
             items: vec![
                 MenuItem::action("设置…", OpenSettings),
-                MenuItem::action("退出 Speaky", Quit),
+                MenuItem::action(format!("退出 {}", display_name()), Quit),
             ],
         }]);
         cx.activate(true);
-        #[cfg(target_os = "macos")]
-        cx.defer(|_| mac_dictation::request_access());
         #[cfg(windows)]
         let _ = window.update(cx, |view, _, cx| {
             cx.observe_self(|view, cx| view.sync_floating(cx)).detach();

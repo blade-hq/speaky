@@ -80,16 +80,39 @@ fn preview_boundary(samples: &[i16]) -> (usize, bool) {
     }
 }
 
-/// Thread-safe wrapper for cpal Stream
-/// cpal::Stream doesn't implement Send/Sync, so we need to protect it with a Mutex
-/// and only allow access through our controlled methods
-struct StreamHandle(Option<Stream>);
+struct Endpoint {
+    stream: Option<Stream>,
+    device: Option<Device>,
+}
+
+#[cfg(windows)]
+mod wasapi;
+#[cfg(windows)]
+use wasapi::{query, Input};
+
+#[cfg(not(windows))]
+struct Input(Mutex<Endpoint>);
+
+#[cfg(not(windows))]
+impl Input {
+    fn new(f: impl FnOnce() -> Endpoint) -> Result<Self, String> {
+        Ok(Self(Mutex::new(f())))
+    }
+    fn with<T>(&self, f: impl FnOnce(&mut Endpoint) -> T) -> Result<T, String> {
+        Ok(f(&mut self.0.lock()))
+    }
+}
+
+#[cfg(not(windows))]
+fn query<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    Ok(f())
+}
 
 /// Streaming area resampler. Each 16 kHz output sample is the weighted mean
 /// of the source interval it represents. This provides a small anti-aliasing
 /// low-pass filter and, unlike selecting every Nth source sample, keeps its
 /// phase continuous across CPAL callback boundaries.
-struct AreaResampler {
+pub(super) struct AreaResampler {
     output_interval: u64,
     remaining: u64,
     weighted_sum: f64,
@@ -97,7 +120,7 @@ struct AreaResampler {
 }
 
 impl AreaResampler {
-    fn new(input_rate: u32) -> Self {
+    pub(super) fn new(input_rate: u32) -> Self {
         // Integer phase units avoid long-term drift for rates such as
         // 44.1 kHz that cannot be represented exactly as a floating ratio.
         let output_interval = input_rate as u64;
@@ -109,7 +132,7 @@ impl AreaResampler {
         }
     }
 
-    fn push(&mut self, sample: f64, output: &mut Vec<i16>, gain: f64) {
+    pub(super) fn push(&mut self, sample: f64, output: &mut Vec<i16>, gain: f64) {
         let mut source_weight = SAMPLE_RATE as u64;
         while source_weight > 0 {
             let weight = source_weight.min(self.remaining);
@@ -129,15 +152,55 @@ impl AreaResampler {
     }
 }
 
+// Manual recordings keep the existing fallback when a saved device disappears.
+// Hands-free capture must never silently switch to an unrelated endpoint.
+fn choose_device<T: Clone>(
+    devices: &[T],
+    index: Option<u32>,
+    name: Option<&str>,
+    standby: bool,
+    label: impl Fn(&T) -> Option<String>,
+    default: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if let Some(name) = name {
+        let found = devices.iter().find(|d| label(d).as_deref() == Some(name));
+        if found.is_some() || standby {
+            return found.cloned();
+        }
+    }
+    if let Some(index) = index {
+        let found = devices.get(index as usize);
+        if found.is_some() || standby {
+            return found.cloned();
+        }
+        warn!("Audio device index {index} is unavailable, trying the default input");
+    }
+    let system = default();
+    if standby {
+        system
+    } else {
+        system.or_else(|| devices.last().cloned())
+    }
+}
+
 /// Audio recorder using cpal for cross-platform support
 pub struct AudioRecorder {
-    device: Option<Device>,
-    stream: Mutex<StreamHandle>,
-    frames: Arc<Mutex<Vec<i16>>>,
-    is_recording: Arc<AtomicBool>,
+    input: Input,
+    capture: Arc<Capture>,
+}
+
+type LevelCallback = Box<dyn Fn(f32) + Send + Sync>;
+type DataCallback = Box<dyn Fn(&[u8]) + Send + Sync>;
+
+// This is the only state shared with the audio callback. It holds no
+// operating-system device or stream handles.
+struct Capture {
+    standby: AtomicBool,
+    frames: Mutex<Vec<i16>>,
+    is_recording: AtomicBool,
     gain: f64,
-    audio_level_callback: Arc<Mutex<Option<Box<dyn Fn(f32) + Send + Sync>>>>,
-    audio_data_callback: Arc<Mutex<Option<Box<dyn Fn(&[u8]) + Send + Sync>>>>,
+    audio_level_callback: Mutex<Option<LevelCallback>>,
+    audio_data_callback: Mutex<Option<DataCallback>>,
 }
 
 impl AudioRecorder {
@@ -161,58 +224,87 @@ impl AudioRecorder {
         device_name: Option<&str>,
         gain: f64,
     ) -> Result<Self, String> {
+        Self::configured(device_index, device_name, gain, false)
+    }
+
+    fn configured(
+        device_index: Option<u32>,
+        device_name: Option<&str>,
+        gain: f64,
+        standby: bool,
+    ) -> Result<Self, String> {
+        let clamped_gain = gain.clamp(0.1, 5.0);
+        let device_name = device_name.map(str::to_owned);
+        let input = Input::new(move || {
+            Self::select_device(device_index, device_name.as_deref(), clamped_gain, standby)
+        })?;
+        Ok(Self {
+            input,
+            capture: Arc::new(Capture {
+                standby: AtomicBool::new(standby),
+                frames: Mutex::new(Vec::with_capacity(SAMPLE_RATE as usize * 60)),
+                is_recording: AtomicBool::new(false),
+                gain: clamped_gain,
+                audio_level_callback: Mutex::new(None),
+                audio_data_callback: Mutex::new(None),
+            }),
+        })
+    }
+
+    fn select_device(
+        device_index: Option<u32>,
+        device_name: Option<&str>,
+        clamped_gain: f64,
+        standby: bool,
+    ) -> Endpoint {
         let host = cpal::default_host();
 
-        // Device enumeration can change while a USB microphone is being
-        // reconnected. Keep a valid configured device when possible, but do
-        // not leave the recorder unusable when the saved index is stale.
-        let mut enumerated = host
-            .input_devices()
-            .map(|devices| devices.collect::<Vec<_>>())
-            .unwrap_or_default();
-        let named = device_name.and_then(|name| {
-            enumerated
-                .iter()
-                .find(|device| device.name().ok().as_deref() == Some(name))
-                .cloned()
-        });
-        let device = if named.is_some() {
-            named
-        } else if let Some(index) = device_index {
-            let selected = enumerated.get(index as usize).cloned();
-            if selected.is_none() {
-                warn!(
-                    "Configured audio device index {} is unavailable; falling back to the default input",
-                    index
-                );
-            }
-            selected
-                .or_else(|| host.default_input_device())
-                .or_else(|| enumerated.pop())
+        // On standby only open the selected (or system default) microphone.
+        // During a hotplug, an arbitrary working input could be a virtual
+        // loopback device or have a different voice calibration.
+        let inputs = if standby && device_name.is_none() && device_index.is_none() {
+            Vec::new()
         } else {
-            host.default_input_device().or_else(|| enumerated.pop())
+            host.input_devices()
+                .map(|d| d.collect())
+                .unwrap_or_default()
         };
+        let device = choose_device(
+            &inputs,
+            device_index,
+            device_name,
+            standby,
+            |d| d.name().ok(),
+            || host.default_input_device(),
+        );
 
-        let clamped_gain = gain.clamp(0.1, 5.0);
-        if device.is_none() {
+        if let Some(input) = &device {
+            if let Ok(name) = input.name() {
+                info!("Using audio device: {name} with gain {clamped_gain}");
+            }
+        } else {
             warn!("No audio input device found, recording may not work");
-        } else if let Ok(device_name) = device.as_ref().unwrap().name() {
-            info!(
-                "Using audio device: {} with gain {}",
-                device_name, clamped_gain
-            );
         }
 
-        Ok(Self {
+        Endpoint {
             device,
-            stream: Mutex::new(StreamHandle(None)),
-            // Pre-allocate with capacity to reduce reallocations during recording
-            frames: Arc::new(Mutex::new(Vec::with_capacity(SAMPLE_RATE as usize * 60))), // 1 minute max
-            is_recording: Arc::new(AtomicBool::new(false)),
-            gain: clamped_gain,
-            audio_level_callback: Arc::new(Mutex::new(None)),
-            audio_data_callback: Arc::new(Mutex::new(None)),
-        })
+            stream: None,
+        }
+    }
+
+    /// Use the device that successfully produced audio, including after fallback.
+    pub fn input_name(&self) -> Option<String> {
+        self.input
+            .with(|input| input.device.as_ref()?.name().ok())
+            .ok()
+            .flatten()
+            .filter(|n| !n.trim().is_empty())
+    }
+
+    pub fn default_input_name() -> Option<String> {
+        query(|| cpal::default_host().default_input_device()?.name().ok())
+            .ok()
+            .flatten()
     }
 
     /// Get list of available input devices
@@ -220,6 +312,10 @@ impl AudioRecorder {
     /// # Returns
     /// Vector of tuples containing (device_index, device_name)
     pub fn get_devices() -> Vec<(u32, String)> {
+        query(Self::enumerate_devices).unwrap_or_default()
+    }
+
+    fn enumerate_devices() -> Vec<(u32, String)> {
         let host = cpal::default_host();
         let mut devices = Vec::new();
 
@@ -239,7 +335,7 @@ impl AudioRecorder {
     where
         F: Fn(f32) + Send + Sync + 'static,
     {
-        *self.audio_level_callback.lock() = Some(Box::new(callback));
+        *self.capture.audio_level_callback.lock() = Some(Box::new(callback));
     }
 
     /// Set the audio data callback for streaming ASR
@@ -247,11 +343,11 @@ impl AudioRecorder {
     where
         F: Fn(&[u8]) + Send + Sync + 'static,
     {
-        *self.audio_data_callback.lock() = Some(Box::new(callback));
+        *self.capture.audio_data_callback.lock() = Some(Box::new(callback));
     }
 
     pub fn clear_audio_data_callback(&mut self) {
-        *self.audio_data_callback.lock() = None;
+        *self.capture.audio_data_callback.lock() = None;
     }
 
     /// Start recording
@@ -270,7 +366,7 @@ impl AudioRecorder {
         self.start_with_frames(Self::recorded_frames(wav)?)
     }
 
-    fn recorded_frames(wav: &[u8]) -> Result<Vec<i16>, String> {
+    pub(crate) fn recorded_frames(wav: &[u8]) -> Result<Vec<i16>, String> {
         let payload = wav.get(44..).filter(|payload| {
             wav.starts_with(b"RIFF")
                 && wav.get(8..16) == Some(b"WAVEfmt ")
@@ -288,32 +384,41 @@ impl AudioRecorder {
     }
 
     fn start_with_frames(&mut self, initial_frames: Vec<i16>) -> Result<(), String> {
-        if self.is_recording.load(Ordering::SeqCst) {
+        if self.capture.is_recording.load(Ordering::SeqCst) {
             debug!("Already recording, ignoring start request");
             return Ok(());
         }
 
         let saved_samples = initial_frames.len();
-        *self.frames.lock() = initial_frames;
-        self.is_recording.store(true, Ordering::SeqCst);
+        *self.capture.frames.lock() = initial_frames;
+        self.capture.is_recording.store(true, Ordering::SeqCst);
 
-        let frames = Arc::clone(&self.frames);
-        let is_recording = Arc::clone(&self.is_recording);
-        let audio_level_callback = Arc::clone(&self.audio_level_callback);
-        let audio_data_callback = Arc::clone(&self.audio_data_callback);
-        let gain = self.gain;
+        let capture = Arc::clone(&self.capture);
+        let result = self
+            .input
+            .with(move |input| Self::open_stream(input, capture, saved_samples))
+            .and_then(|result| result);
+        if result.is_err() {
+            self.capture.is_recording.store(false, Ordering::SeqCst);
+        }
+        result
+    }
 
-        // Prefer the configured/default device, but always keep every current
-        // input device as a fallback. Device indices are not stable across
-        // PipeWire/ALSA restarts or USB reconnects, so restricting an
-        // explicitly configured index to one candidate can permanently make
-        // recording fail after the device list changes.
+    fn open_stream(
+        input: &mut Endpoint,
+        capture: Arc<Capture>,
+        saved_samples: usize,
+    ) -> Result<(), String> {
+        // USB reconnects and audio service restarts can invalidate indices.
+        // A user-initiated recording can try other devices if the first fails.
         let mut candidates = Vec::new();
-        if let Some(device) = self.device.take() {
+        if let Some(device) = input.device.take() {
             candidates.push(device);
         }
-        if let Ok(devices) = cpal::default_host().input_devices() {
-            candidates.extend(devices);
+        if !capture.standby.load(Ordering::Relaxed) {
+            if let Ok(devices) = cpal::default_host().input_devices() {
+                candidates.extend(devices);
+            }
         }
 
         // On Linux, PipeWire/ALSA may expose a virtual "default" endpoint
@@ -338,7 +443,6 @@ impl AudioRecorder {
         });
 
         if candidates.is_empty() {
-            self.is_recording.store(false, Ordering::SeqCst);
             return Err("No audio input device available".to_string());
         }
 
@@ -365,11 +469,7 @@ impl AudioRecorder {
                     &stream_config,
                     input_rate,
                     input_channels,
-                    gain,
-                    Arc::clone(&frames),
-                    Arc::clone(&is_recording),
-                    Arc::clone(&audio_level_callback),
-                    Arc::clone(&audio_data_callback),
+                    Arc::clone(&capture),
                     |sample| sample,
                 ),
                 SampleFormat::F32 => build_stream::<f32>(
@@ -377,11 +477,7 @@ impl AudioRecorder {
                     &stream_config,
                     input_rate,
                     input_channels,
-                    gain,
-                    Arc::clone(&frames),
-                    Arc::clone(&is_recording),
-                    Arc::clone(&audio_level_callback),
-                    Arc::clone(&audio_data_callback),
+                    Arc::clone(&capture),
                     |sample| (sample.clamp(-1.0, 1.0) * 32767.0) as i16,
                 ),
                 SampleFormat::U16 => build_stream::<u16>(
@@ -389,11 +485,7 @@ impl AudioRecorder {
                     &stream_config,
                     input_rate,
                     input_channels,
-                    gain,
-                    Arc::clone(&frames),
-                    Arc::clone(&is_recording),
-                    Arc::clone(&audio_level_callback),
-                    Arc::clone(&audio_data_callback),
+                    Arc::clone(&capture),
                     |sample| (sample as i32 - 32768) as i16,
                 ),
                 format => Err(format!("unsupported sample format {:?}", format)),
@@ -420,26 +512,25 @@ impl AudioRecorder {
             // accepting it, then continue with the next input device.
             std::thread::sleep(Duration::from_millis(150));
             // On resume, the saved samples must not count as microphone input.
-            if frames.lock().len() == saved_samples {
+            if capture.frames.lock().len() == saved_samples {
                 warn!(
                     "Audio device '{}' produced no frames; trying fallback",
                     device_name
                 );
-                self.is_recording.store(false, Ordering::SeqCst);
+                capture.is_recording.store(false, Ordering::SeqCst);
                 drop(stream);
-                self.frames.lock().truncate(saved_samples);
-                self.is_recording.store(true, Ordering::SeqCst);
+                capture.frames.lock().truncate(saved_samples);
+                capture.is_recording.store(true, Ordering::SeqCst);
                 last_error = Some(format!("device '{}' produced no frames", device_name));
                 continue;
             }
 
             info!("Recording started successfully on '{}'", device_name);
-            self.device = Some(device);
-            self.stream.lock().0 = Some(stream);
+            input.device = Some(device);
+            input.stream = Some(stream);
             return Ok(());
         }
 
-        self.is_recording.store(false, Ordering::SeqCst);
         Err(format!(
             "Failed to start any audio input device{}",
             last_error
@@ -456,15 +547,15 @@ impl AudioRecorder {
     /// # Notes
     /// Returns empty Vec if no audio was captured
     pub fn stop(&mut self) -> Vec<u8> {
-        if !self.is_recording.load(Ordering::SeqCst) {
+        if !self.capture.is_recording.load(Ordering::SeqCst) {
             debug!("Not recording, stop is no-op");
             return Vec::new();
         }
 
-        self.is_recording.store(false, Ordering::SeqCst);
+        self.capture.is_recording.store(false, Ordering::SeqCst);
 
-        if let Some(stream) = self.stream.lock().0.take() {
-            drop(stream);
+        if let Err(error) = self.input.with(|input| drop(input.stream.take())) {
+            warn!("Could not stop the input stream: {}", error);
         }
 
         let wav_data = self.wav_snapshot();
@@ -475,15 +566,59 @@ impl AudioRecorder {
     }
 
     pub fn wav_snapshot(&self) -> Vec<u8> {
-        let frames = self.frames.lock().clone();
+        let frames = self.capture.frames.lock().clone();
         if frames.is_empty() {
             return Vec::new();
         }
         self.create_wav(&frames)
     }
 
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+    pub(crate) fn listen(
+        index: Option<u32>,
+        name: Option<&str>,
+        gain: f64,
+    ) -> Result<(Self, String), String> {
+        let mut recorder = Self::configured(index, name, gain, true)?;
+        let actual = recorder
+            .input_name()
+            .ok_or("指定的麦克风不可用，请检查输入设备。")?;
+        recorder.start()?;
+        Ok((recorder, actual))
+    }
+
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+    pub(crate) fn pending_audio(&self) -> Vec<i16> {
+        self.capture.frames.lock().drain(..).collect()
+    }
+
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+    pub(crate) fn promote(&self, prefix: &[i16]) {
+        let mut buffer = self.capture.frames.lock();
+        buffer.splice(..0, prefix.iter().copied());
+        self.capture.standby.store(false, Ordering::Relaxed);
+    }
+
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+    pub fn since(&self, cursor: usize) -> Vec<i16> {
+        self.capture
+            .frames
+            .lock()
+            .get(cursor..)
+            .unwrap_or_default()
+            .to_vec()
+    }
+
+    #[cfg(all(
+        test,
+        any(target_os = "macos", all(windows, feature = "windows-hands-free"))
+    ))]
+    pub(crate) fn simulate_input(&self, samples: &[i16]) {
+        self.capture.frames.lock().extend_from_slice(samples);
+    }
+
     pub fn sample_count(&self) -> usize {
-        self.frames.lock().len()
+        self.capture.frames.lock().len()
     }
 
     pub fn wav_preview_since(
@@ -492,7 +627,7 @@ impl AudioRecorder {
         last_decoded: usize,
         first_preview: bool,
     ) -> Option<PreviewAudio> {
-        let frames = self.frames.lock();
+        let frames = self.capture.frames.lock();
         let available = frames.get(start..)?;
         let step = if first_preview {
             FIRST_PREVIEW_STEP
@@ -522,12 +657,12 @@ impl AudioRecorder {
     /// # Returns
     /// true if recording, false otherwise
     pub fn is_recording(&self) -> bool {
-        self.is_recording.load(Ordering::SeqCst)
+        self.capture.is_recording.load(Ordering::SeqCst)
     }
 
     /// Get current audio level (0.0 - 1.0)
     pub fn get_audio_level(&self) -> f32 {
-        let frames = self.frames.lock();
+        let frames = self.capture.frames.lock();
         let start = frames.len().saturating_sub(WINDOW_SAMPLES);
         meter::level(&frames[start..])
     }
@@ -535,7 +670,7 @@ impl AudioRecorder {
     pub fn voice_activity(&self) -> VoiceActivity {
         let mut window = [0; WINDOW_SAMPLES];
         let length = {
-            let frames = self.frames.lock();
+            let frames = self.capture.frames.lock();
             let tail = &frames[frames.len().saturating_sub(WINDOW_SAMPLES)..];
             window[..tail.len()].copy_from_slice(tail);
             tail.len()
@@ -546,7 +681,7 @@ impl AudioRecorder {
 
     /// Get raw PCM data (for streaming)
     pub fn get_pcm_data(&self) -> Vec<u8> {
-        let frames = self.frames.lock();
+        let frames = self.capture.frames.lock();
         let mut data = Vec::with_capacity(frames.len() * 2);
         for sample in frames.iter() {
             data.extend_from_slice(&sample.to_le_bytes());
@@ -600,11 +735,7 @@ fn build_stream<T>(
     config: &StreamConfig,
     input_rate: u32,
     input_channels: usize,
-    gain: f64,
-    frames: Arc<Mutex<Vec<i16>>>,
-    is_recording: Arc<AtomicBool>,
-    audio_level_callback: Arc<Mutex<Option<Box<dyn Fn(f32) + Send + Sync>>>>,
-    audio_data_callback: Arc<Mutex<Option<Box<dyn Fn(&[u8]) + Send + Sync>>>>,
+    capture: Arc<Capture>,
     converter: fn(T) -> i16,
 ) -> Result<Stream, String>
 where
@@ -619,7 +750,7 @@ where
         .build_input_stream(
             config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
-                if !is_recording.load(Ordering::SeqCst) {
+                if !capture.is_recording.load(Ordering::SeqCst) {
                     return;
                 }
 
@@ -633,7 +764,7 @@ where
 
                     let sum: i64 = frame.iter().map(|&sample| converter(sample) as i64).sum();
                     let mono = sum as f64 / frame.len() as f64;
-                    resampler.push(mono, &mut processed, gain);
+                    resampler.push(mono, &mut processed, capture.gain);
                 }
                 if processed.is_empty() {
                     return;
@@ -642,17 +773,22 @@ where
                 let sum: i64 = processed.iter().map(|&sample| (sample as i64).abs()).sum();
                 let average = sum as f32 / processed.len() as f32;
                 let level = (average / 32768.0).min(1.0);
-                if let Some(ref callback) = *audio_level_callback.lock() {
+                if let Some(ref callback) = *capture.audio_level_callback.lock() {
                     callback(level);
                 }
-                if let Some(ref callback) = *audio_data_callback.lock() {
+                if let Some(ref callback) = *capture.audio_data_callback.lock() {
                     let mut pcm = Vec::with_capacity(processed.len() * 2);
                     for sample in &processed {
                         pcm.extend_from_slice(&sample.to_le_bytes());
                     }
                     callback(&pcm);
                 }
-                frames.lock().extend_from_slice(&processed);
+                let mut buffer = capture.frames.lock();
+                buffer.extend_from_slice(&processed);
+                if capture.standby.load(Ordering::Relaxed) && buffer.len() > 32000 {
+                    let excess = buffer.len() - 32000;
+                    buffer.drain(..excess);
+                }
             },
             move |error| {
                 error!("Audio stream error: {:?}", error);
@@ -666,14 +802,44 @@ where
 
 impl Drop for AudioRecorder {
     fn drop(&mut self) {
-        self.is_recording.store(false, Ordering::SeqCst);
-        self.stream.lock().0.take();
+        self.capture.is_recording.store(false, Ordering::SeqCst);
     }
 }
+
+// Windows keeps native handles on the audio thread and is Send + Sync
+// without an unsafe implementation. Other backends guard them with Input.
+#[cfg(not(windows))]
+unsafe impl Send for AudioRecorder {}
+#[cfg(not(windows))]
+unsafe impl Sync for AudioRecorder {}
 
 #[cfg(test)]
 mod tests {
     use super::{AreaResampler, AudioRecorder, SAMPLE_RATE};
+
+    #[test]
+    fn standby_never_substitutes_a_different_input() {
+        let select = |index, name, standby, default| {
+            super::choose_device(
+                &["virtual", "usb"],
+                index,
+                name,
+                standby,
+                |label| Some(label.to_string()),
+                || default,
+            )
+        };
+        assert_eq!(
+            select(Some(0), Some("usb"), true, Some("virtual")),
+            Some("usb")
+        );
+        assert_eq!(select(Some(0), Some("gone"), true, Some("virtual")), None);
+        assert_eq!(select(Some(7), None, true, Some("virtual")), None);
+        assert_eq!(select(None, None, true, None), None);
+        assert_eq!(select(None, None, true, Some("system")), Some("system"));
+        assert_eq!(select(Some(7), None, false, Some("system")), Some("system"));
+        assert_eq!(select(None, Some("gone"), false, None), Some("usb"));
+    }
 
     #[test]
     fn resumes_saved_pcm_without_losing_samples() {
@@ -695,11 +861,13 @@ mod tests {
         let recorder = AudioRecorder::new_with_name(None, None, 1.0).unwrap();
         let second = SAMPLE_RATE as usize;
         recorder
+            .capture
             .frames
             .lock()
             .resize(super::FIRST_PREVIEW_STEP - 1, 100);
         assert!(recorder.wav_preview_since(0, 0, true).is_none());
         recorder
+            .capture
             .frames
             .lock()
             .resize(super::FIRST_PREVIEW_STEP, 100);
@@ -708,11 +876,11 @@ mod tests {
         assert!(!partial.complete);
         assert_eq!(partial.end, super::FIRST_PREVIEW_STEP);
         assert!(recorder.wav_preview_since(0, partial.end, false).is_none());
-        recorder.frames.lock().resize(second, 100);
+        recorder.capture.frames.lock().resize(second, 100);
         assert!(recorder.wav_preview_since(0, partial.end, false).is_none());
-        recorder.frames.lock().resize(2 * second, 200);
-        recorder.frames.lock().resize(3 * second, 0);
-        recorder.frames.lock().resize(5 * second, 500);
+        recorder.capture.frames.lock().resize(2 * second, 200);
+        recorder.capture.frames.lock().resize(3 * second, 0);
+        recorder.capture.frames.lock().resize(5 * second, 500);
         let first = recorder.wav_preview_since(0, partial.end, false).unwrap();
         let next = recorder
             .wav_preview_since(first.end, first.end, false)
@@ -728,10 +896,18 @@ mod tests {
     #[test]
     fn room_tone_is_skipped_only_in_preview() {
         let recorder = AudioRecorder::new_with_name(None, None, 1.0).unwrap();
-        recorder.frames.lock().resize(super::PREVIEW_STEP, 3);
+        recorder
+            .capture
+            .frames
+            .lock()
+            .resize(super::PREVIEW_STEP, 3);
         let quiet = recorder.wav_preview_since(0, 0, true).unwrap();
         assert!(quiet.wav.is_empty());
-        recorder.frames.lock().resize(super::PREVIEW_STEP * 2, 20);
+        recorder
+            .capture
+            .frames
+            .lock()
+            .resize(super::PREVIEW_STEP * 2, 20);
         let start = quiet.next_start_after_quiet(0);
         let voice = recorder.wav_preview_since(start, quiet.end, true).unwrap();
         assert!(!voice.wav.is_empty());
@@ -788,7 +964,3 @@ mod tests {
         assert_eq!(chunked_output, whole_output);
     }
 }
-
-// Make AudioRecorder thread-safe by using Arc<Mutex<>> internally
-unsafe impl Send for AudioRecorder {}
-unsafe impl Sync for AudioRecorder {}

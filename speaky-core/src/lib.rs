@@ -18,3 +18,15 @@ pub mod polish_preferences;
 pub mod session;
 pub mod terms;
 pub mod wave;
+
+#[cfg(all(windows, feature = "windows-hands-free"))]
+mod voice_runtime;
+
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+pub mod hands_free;
+
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+pub mod speaker;
+
+#[cfg(target_os = "macos")]
+pub mod separation;

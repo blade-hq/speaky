@@ -4,6 +4,11 @@ mod effects;
 mod layout;
 mod motion;
 mod platform;
+#[cfg(target_os = "macos")]
+pub(crate) use platform::MicAccess;
+#[cfg(target_os = "macos")]
+pub(crate) const MIC_SETTINGS: &str = platform::MICROPHONE_SETTINGS;
+
 pub(crate) async fn microphone_permission() -> bool {
     platform::microphone_permission().await
 }
@@ -96,6 +101,13 @@ pub(crate) struct Tour {
 }
 
 impl Tour {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn reset_mic_result(&mut self) {
+        if self.microphone != Microphone::Checking {
+            self.microphone = Microphone::Untested;
+        }
+    }
+
     pub(crate) fn load(cx: &mut Context<Speaky>) -> Self {
         let mut layout = Layout::default();
         layout.reset();
@@ -327,7 +339,7 @@ impl Speaky {
             GuideAction::Shortcut => self.open_shortcut_settings(window, cx),
             GuideAction::Language(code) => self.guide_language(code, cx),
             #[cfg(target_os = "macos")]
-            GuideAction::Accessibility => crate::mac_dictation::request_access(),
+            GuideAction::Accessibility => crate::mac_dictation::open_accessibility_settings(cx),
             GuideAction::Models => self.toggle_model_picker(cx),
             #[cfg(any(windows, target_os = "macos"))]
             GuideAction::Service => self.open_service_settings(window, cx),
@@ -361,6 +373,8 @@ impl Speaky {
             };
             let _ = entity.update(cx, |view, cx| {
                 if view.tour.microphone_check == check {
+                    #[cfg(target_os = "macos")]
+                    view.refresh_permissions(false, cx);
                     view.tour.microphone = state;
                     cx.notify();
                 }
@@ -425,6 +439,8 @@ impl Speaky {
         let frame = self.tour.frame;
         let (primary, companion) = match frame.scene {
             Scene::Welcome | Scene::Finish | Scene::Exit => (Anchor::Workspace, None),
+            #[cfg(target_os = "macos")]
+            Scene::Microphone if self.tour.at(Step::Permissions) => (Anchor::Permissions, None),
             Scene::Microphone => (Anchor::Input, None),
             Scene::Model if self.tour.at(Step::Shortcut) => (Anchor::Shortcut, None),
             Scene::Model if self.tour.at(Step::Language) => (Anchor::Language, None),

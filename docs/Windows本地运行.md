@@ -18,6 +18,29 @@ cargo build --locked --manifest-path .\speaky-gpui\Cargo.toml
 
 要在开发机上生成可分发的 release 版本，请安装包含 `fxc.exe` 的 Windows SDK，并设置 `GPUI_FXC_PATH` 指向此文件，例如 `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe`，再执行 `cargo build --release --locked --manifest-path .\speaky-gpui\Cargo.toml`。这个版本包含已经编译的界面着色器。使用便携包的电脑可直接运行。
 
+## 免手听写试用版
+
+适用于 Windows 10/11 x64。解压完整目录，保留与程序同级的 DLL 和 `voice-models` 文件夹。交叉编译试用包内嵌界面着色器源码，由本机 Direct3D 编译。个人配置、声纹和密钥不会随包分发。如果提示语音运行库不匹配，请将整个压缩包解压到空文件夹，确认 `onnxruntime.dll` 和 `sherpa-onnx-c-api.dll` 均与 `speaky-gpui.exe` 同级，然后重启应用。无需替换 Windows 系统文件。
+
+1. 打开 `start-windows.cmd`。含 `packs/whisper-base-managed` 的离线包在无配置时默认使用本地 Whisper Base，保留已有配置。建议先选择中文并试转写。精简包需另选本地模型或识别服务。远程服务会收到听写音频。
+2. 如需只识别自己的声音，在「设置 → 本地声纹」点击「登记 32 秒」，在安静处单独讲话。换麦克风后点「测试 8 秒」，说「卡巴斯基，现在测试麦克风，卡巴斯基」，查看本地唤醒、声纹和结束词结果。需要时可「校准 32 秒」或「撤销校准」。现场录制的登记、测试、校准音频保存在本地历史，可手动删除。可直接选择「用录音登记」或「比对录音」，支持 [Symphonia](https://github.com/pdeljanov/Symphonia) 解码的 M4A、WAV、MP3、FLAC。文件只在本机读取前 3 分钟，不另存。每个用户配置目录保存一人的主声纹。
+3. 点击「开启监听」，把光标放在记事本，说「卡巴斯基，明天上午十点开会，卡巴斯基」。等待文字写入，检查原有文字是否保留。说「取消卡巴斯基」可取消本次听写，已录音频仍保存。最后由用户手动发送。
+4. 语音停录后，完整结束词和已知同音写法会从句尾去掉。若转写遗漏结束词或把它识别成其他文字，仍会写入正文，保留拿不准的尾字。取消录音或没有识别出正文时不写入。可在历史中重听或切换引擎重新转写。锁屏会关闭监听。已识别的密码框会阻止语音操作。应用不支持写入或焦点变化时，检查剪贴板提示及历史。本版本不执行语音快捷指令，不提供 Apple Silicon 上的实时人声分离。
+
+选择系统默认输入后，待机监听会跟随换麦。默认设备断开时立即重连，失败后按 1、2、4、8 秒间隔重试。锁屏或手动关闭监听会取消重试。选定具体麦克风时，待机不改用其他输入。正在听写时不切换设备。
+
+通用模型包括 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 中英关键词检测和 [3D-Speaker](https://github.com/modelscope/3D-Speaker) CAM++，推理使用 [ONNX Runtime](https://github.com/microsoft/onnxruntime)。优先使用配置目录中的模型，否则使用便携包内的文件。默认个人配置目录为 `%APPDATA%\speaky\gpui`，可通过 `SPEAKY_CONFIG_DIR` 指定其他目录。可在「设置 → 本地声纹」确认删除声纹和全部设备校准。手动清理时，退出应用后删除该目录下的 `speaker\campplus-v1.json` 和 `speaker\campplus-microphones-v1.json` 可清除声纹和校准，原始历史录音需另行删除。
+
+从源码构建时使用 x64 工具链及前述 Windows SDK，以下命令适用于默认 target 目录。已有便携包无需执行。模型安装脚本可用 `-OfflineSource` 指定含两个原始下载文件的离线目录。
+
+```powershell
+cargo build --release --locked -p speaky-gpui --features windows-hands-free
+.\scripts\install-voice.ps1 -Destination .\target\voice-models
+.\scripts\package-windows.ps1 -Executable .\target\release\speaky-gpui.exe -VoiceModels .\target\voice-models -Output .\target\Speaky-P0-Windows-x64.zip
+```
+
+若要同时打包离线 Whisper Base，先构建仓库的 `scripts/build-whisper-runtime.sh`，将 [Whisper 的许可证](https://github.com/openai/whisper/blob/main/LICENSE) 保存为运行库目录下的 `whisper-LICENSE`，然后在打包命令后加上 `-WhisperRuntime .\target\whisper-runtime -WhisperBase .\ggml-base.bin`。脚本会核对与应用内下载相同的模型校验值。
+
 ## 在听写首页选择本地模型
 
 在「设置 → 识别 → 接入方式」输入服务地址后，Speaky 会自动检测协议并用内置录音试转写。三种接入方式和本机服务的启动步骤见 [识别服务接入指南](ASR-frameworks.md)。

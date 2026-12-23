@@ -360,7 +360,7 @@ impl Speaky {
                             .text_color(rgb(0xddf5e6))
                             .text_size(px(18.))
                             .font_weight(FontWeight::BOLD)
-                            .child("Speaky"),
+                            .child(crate::display_name()),
                     ),
             )
             .child(
@@ -382,7 +382,10 @@ impl Speaky {
                     .text_color(rgb(0xc9e1d3))
                     .text_size(px(13.))
                     .line_height(px(20.))
-                    .child("欢迎使用 Speaky，试着录下你的第一句话。"),
+                    .child(format!(
+                        "欢迎使用 {}，试着录下你的第一句话。",
+                        crate::display_name()
+                    )),
             )
             .child(
                 div()
@@ -459,13 +462,11 @@ impl Speaky {
         } else {
             match step {
                 Step::Welcome => unreachable!("the welcome uses its own layout"),
-                Step::Permissions => {
-                    let words = Copy::new(Icon::Microphone, "开通所需权限", "允许麦克风访问。macOS 还需允许辅助功能，才能向其他应用输入文字。")
-                        .tool("允许并检测麦克风", Action::CheckMicrophone);
-                    #[cfg(target_os = "macos")]
-                    let words = words.tool("允许辅助功能", Action::Accessibility);
-                    words
-                }
+                #[cfg(target_os = "macos")]
+                Step::Permissions => self.permissions_copy(),
+                #[cfg(not(target_os = "macos"))]
+                Step::Permissions => Copy::new(Icon::Microphone, "开通所需权限", "请允许访问麦克风，以便录音和听写。")
+                    .tool("允许并检测麦克风", Action::CheckMicrophone),
                 Step::Shortcut => Copy::new(Icon::Settings, "熟悉听写快捷键", "按一次开始，再按一次停止并保存。录音中可以切换应用；Esc 取消转写并保留音频。")
                     .tool("设置快捷键", Action::Shortcut),
                 Step::Language => Copy::new(Icon::Model, "选择常用识别语言", "推荐选择你主要使用的语言；经常切换语言时选择自动检测。"),
@@ -506,6 +507,10 @@ impl Speaky {
                     }
                 }
                 Step::Result => self.result_copy(scene),
+                #[cfg(target_os = "macos")]
+                Step::Practice if !self.permissions.accessibility => Copy::new(
+                    Icon::Guide, "辅助功能未授权", "目前听写结束后需要手动粘贴。若想自动输入，请在系统设置中为此应用开启辅助功能。")
+                    .tool("打开系统设置", Action::Accessibility),
                 Step::Practice => Copy::new(Icon::Guide, "试一次真实输入", "切到任意应用的输入框，按听写快捷键说一句，再按一次结束。文字会写入停止时的输入框，由你决定发送。完成后返回继续。")
                     .tool("查看或更改快捷键", Action::Shortcut),
                 Step::Finish => Copy::new(
@@ -519,6 +524,26 @@ impl Speaky {
             words.tools = [Some(("停止并保存", Action::Record)), None];
         }
         words
+    }
+
+    #[cfg(target_os = "macos")]
+    fn permissions_copy(&self) -> Copy {
+        use super::MicAccess;
+        let p = self.permissions;
+        let card = Copy::new(Icon::Settings, "检查系统权限", p.mic.label()).notice(
+            if p.accessibility {
+                "辅助功能已授权，可自动粘贴。"
+            } else {
+                "辅助功能未授权，需手动粘贴。"
+            },
+            !p.accessibility,
+            (!p.accessibility).then_some(("打开系统设置", Action::Accessibility)),
+        );
+        match p.mic {
+            MicAccess::NotDetermined => card.tool("允许并检测麦克风", Action::CheckMicrophone),
+            MicAccess::Denied | MicAccess::Unknown => card.tool("麦克风设置", Action::Privacy),
+            _ => card,
+        }
     }
 
     fn microphone_copy(&self) -> Copy {
@@ -539,7 +564,7 @@ impl Speaky {
                 "麦克风可以使用，接下来选择识别模型。",
             ),
             Microphone::Denied => words.tool("重试", Action::CheckMicrophone).notice(
-                "请在系统设置里允许 Speaky 访问麦克风。",
+                "请在系统设置里允许此应用访问麦克风。",
                 true,
                 privacy,
             ),

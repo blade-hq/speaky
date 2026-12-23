@@ -87,6 +87,14 @@ function Install-InitialConfig([string]$text) {
         catch [IO.IOException] { if (!(Test-Path -LiteralPath $config)) { throw } }
     } finally { [IO.File]::Delete($temporary) }
 }
+# A self-contained offline bundle should not require Python or a GPU.
+# Preserve all existing user selections, including remote services.
+if (!(Test-Path -LiteralPath $config) -and
+    (Test-Path -LiteralPath (Join-Path $root 'packs/whisper-base-managed/manifest.json') -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $root 'packs/whisper-base-managed/ggml-base.bin') -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $root 'whisper-runtime/whisper-server.exe') -PathType Leaf)) {
+    Install-InitialConfig "engine:`n  current: local`n  local_pack: whisper-base-managed`n"
+}
 if (!(Test-Path -LiteralPath $config)) {
     try {
         $catalog = & (Join-Path $PSScriptRoot 'local-models.ps1') -Action List

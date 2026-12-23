@@ -27,6 +27,14 @@ pub fn open_recording(
     ))
 }
 
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-hands-free")))]
+pub(crate) fn from_listener(
+    recorder: crate::audio::AudioRecorder,
+    path: std::path::PathBuf,
+) -> DurableRecorder {
+    DurableRecorder { recorder, path }
+}
+
 /// Also protects audio opened on a worker if its UI disappears before delivery.
 pub struct DurableRecorder {
     recorder: crate::audio::AudioRecorder,

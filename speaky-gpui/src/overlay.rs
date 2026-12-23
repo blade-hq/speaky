@@ -79,11 +79,12 @@ impl RecordingOverlay {
                     ..Default::default()
                 },
                 |window, cx| {
-                    window.set_window_title(if show_controls {
-                        "Speaky · 录音"
+                    let kind = if show_controls {
+                        "录音"
                     } else {
-                        "Speaky · 实时字幕"
-                    });
+                        "实时字幕"
+                    };
+                    window.set_window_title(&format!("{} · {kind}", crate::display_name()));
                     #[cfg(windows)]
                     {
                         native_result = show_panel(window, &bounds, &drag, Some(POSITION_FILE));

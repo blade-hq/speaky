@@ -5,7 +5,8 @@ edition = "2021"
 
 [features]
 default = []
-local-packs = ["dep:sha2", "dep:tempfile", "windows-sys/Win32_System_JobObjects", "windows-sys/Win32_System_Diagnostics_ToolHelp"]
+windows-hands-free = ["dep:sherpa-onnx", "dep:symphonia"]
+local-packs = ["dep:tempfile", "windows-sys/Win32_System_JobObjects", "windows-sys/Win32_System_Diagnostics_ToolHelp"]
 
 [dependencies]
 byteorder = "1"
@@ -19,7 +20,7 @@ reqwest = { version = "0.12", features = ["multipart", "native-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-sha2 = { version = "0.10", optional = true }
+sha2 = "0.10"
 tempfile = { version = "3", optional = true }
 thiserror = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
@@ -27,6 +28,8 @@ tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
+symphonia = { optional = true, version = "=0.6.1", default-features = false, features = ["aac", "alac", "isomp4", "mp3", "id3v2", "pcm", "wav", "flac"] }
+sherpa-onnx = { version = "=2.0.4", optional = true, default-features = false, features = ["shared"] }
 unicode-segmentation = "1.12"
 windows = { version = "0.61.3", features = [
     "Win32_Graphics_Gdi",
@@ -53,3 +56,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+symphonia = { version = "=0.6.1", default-features = false, features = ["aac", "alac", "isomp4", "mp3", "id3v2", "pcm", "wav", "flac"] }
+sherpa-onnx = "=2.0.4"

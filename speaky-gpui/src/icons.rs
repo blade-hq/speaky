@@ -15,6 +15,8 @@ pub enum Icon {
     Microphone,
     Stop,
     Check,
+    #[cfg(target_os = "macos")]
+    Alert,
     Close,
     Guide,
     Model,
@@ -24,6 +26,12 @@ impl Icon {
     pub fn render(self, color: u32) -> impl IntoElement {
         let lines: &[&[(f32, f32)]] = match self {
             Self::Check => &[&[(3., 8.), (6.5, 11.5), (13., 4.5)]],
+            #[cfg(target_os = "macos")]
+            Self::Alert => &[
+                &[(8., 1.5), (15., 14.), (1., 14.), (8., 1.5)],
+                &[(8., 6.), (8., 9.)],
+                &[(8., 11.2), (8., 11.6)],
+            ],
             Self::Close => &[&[(4., 4.), (12., 12.)], &[(12., 4.), (4., 12.)]],
             Self::Guide => &[
                 &[
