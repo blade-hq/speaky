@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 const WAKE: &str = "卡巴斯基";
-pub const UNCONFIRMED_END: &str = "未确认完整结束词，未写入。可在录音历史中查看。";
+pub const EMPTY_DICTATION: &str = "没有识别到听写正文，录音已保存在历史中。";
 // Match only complete boundary words. Offline Chinese models may emit a
 // traditional character or a homophone even after acoustic detection.
 const WAKE_FORMS: &[&str] = &[
@@ -338,17 +338,31 @@ pub enum Action {
     Confirm,
     Cancel,
 }
-fn trim(s: &str) -> &str {
-    s.trim_matches(|c: char| c.is_whitespace() || "，,。.!！?？、：:".contains(c))
+fn separator(c: char) -> bool {
+    c.is_whitespace() || "，,。.!！?？、：:".contains(c)
 }
-fn parse(source: &str, spoken_stop: bool) -> Result<Action, String> {
-    let mut body = trim(source);
+fn trim(s: &str) -> &str {
+    s.trim_matches(separator)
+}
+
+#[derive(Debug, PartialEq)]
+enum Incomplete<'a> {
+    Empty,
+    MissingEnd(&'a str),
+}
+
+// A live hypothesis must still contain a complete ending before it can
+// stop the microphone. Only final_action may recover a missing ending.
+fn parse(source: &str, require_end: bool) -> Result<Action, Incomplete<'_>> {
+    let mut draft = source.trim();
+    let start = draft.trim_start_matches(separator);
     for &wake in WAKE_FORMS {
-        if let Some(rest) = body.strip_prefix(wake) {
-            body = trim(rest);
+        if let Some(rest) = start.strip_prefix(wake) {
+            draft = rest.trim_start_matches(separator);
             break;
         }
     }
+    let mut body = trim(draft);
     let mut ended = false;
     for &wake in WAKE_FORMS {
         if let Some(before) = body.strip_suffix(wake) {
@@ -370,8 +384,11 @@ fn parse(source: &str, spoken_stop: bool) -> Result<Action, String> {
             break;
         }
     }
-    if spoken_stop && !ended || body.is_empty() {
-        return Err(UNCONFIRMED_END.into());
+    if body.is_empty() {
+        return Err(Incomplete::Empty);
+    }
+    if require_end && !ended {
+        return Err(Incomplete::MissingEnd(draft));
     }
     let command: String = body
         .chars()
@@ -387,6 +404,21 @@ fn parse(source: &str, spoken_stop: bool) -> Result<Action, String> {
         "取消" => Action::Cancel,
         _ => Action::Text(body.to_owned()),
     })
+}
+
+fn final_action(source: &str, spoken_stop: bool) -> Result<Action, String> {
+    match parse(source, spoken_stop) {
+        Ok(action) => Ok(action),
+        Err(Incomplete::Empty) => Err(EMPTY_DICTATION.into()),
+        Err(Incomplete::MissingEnd(draft)) => {
+            // The recorder has already stopped. Keep uncertain words and
+            // punctuation intact, and never dispatch them as a shortcut.
+            if trim(draft) == "取消" {
+                return Ok(Action::Cancel);
+            }
+            Ok(Action::Text(draft.to_owned()))
+        }
+    }
 }
 
 // A local acoustic stop can be correct even when Whisper spells the final
@@ -505,7 +537,7 @@ impl Turn {
             return Ok(signal);
         }
         // A complete spoken suffix in a live hypothesis can recover a missed
-        // local keyword. No action runs until the FINAL text confirms it.
+        // local keyword. Only the final transcript can authorize a shortcut.
         if self.live.is_some() && self.pending_end.is_none() {
             let partial = self.partial();
             if let Ok(action) = parse(&partial, true) {
@@ -605,7 +637,7 @@ impl Turn {
             (source, engine.name().to_owned())
         };
         history::record(path, &source, &name).map_err(|e| e.to_string())?;
-        let action = parse(&source, self.spoken_stop)?;
+        let action = final_action(&source, self.spoken_stop)?;
         if let Action::Text(body) = action {
             let result =
                 pipeline::rewrite_saved(&self.config, path, terms::correct_dictation(&body));
@@ -754,6 +786,79 @@ mod tests {
         let mut short = VecDeque::from([i16::MIN, 0, 0]);
         assert_eq!(wake_prefix(&mut short), [i16::MIN, 0, 0]);
         assert!(short.is_empty());
+    }
+
+    #[test]
+    fn missing_final_wake_word_keeps_the_entire_draft_only_after_stop() {
+        for (source, expected) in [
+            ("帮我看一下，把自己。", "帮我看一下，把自己。"),
+            ("卡巴斯基，今天开会吗？", "今天开会吗？"),
+            (
+                " 卡巴司机。   第一行\n第二行，卡巴斯。 ",
+                "第一行\n第二行，卡巴斯。",
+            ),
+            ("提醒我把自己的电脑带上", "提醒我把自己的电脑带上"),
+            ("测试卡巴世界", "测试卡巴世界"),
+            ("我说的是卡巴斯基，继续听。", "我说的是卡巴斯基，继续听。"),
+        ] {
+            // In particular, a partial transcript must never stop a live turn.
+            assert_eq!(parse(source, true), Err(Incomplete::MissingEnd(expected)));
+            assert_eq!(
+                final_action(source, true),
+                Ok(Action::Text(expected.into()))
+            );
+        }
+        assert_eq!(
+            final_action("明天开会，卡巴斯基。", true),
+            Ok(Action::Text("明天开会".into()))
+        );
+    }
+
+    #[test]
+    fn unconfirmed_commands_become_text_and_never_press_keys() {
+        for command in [
+            "控制复制",
+            "控制粘贴",
+            "控制撤销",
+            "控制全选",
+            "控制提交",
+            "控制回车",
+            "确认提交",
+            "确认，提交。",
+            "控制提交，卡巴斯基，等等",
+        ] {
+            let source = format!("卡巴斯基，{command}");
+            assert!(parse(&source, true).is_err());
+            assert_eq!(
+                final_action(&source, true),
+                Ok(Action::Text(command.into()))
+            );
+        }
+        assert_eq!(final_action("控制提交，卡巴斯基", true), Ok(Action::Submit));
+        assert_eq!(
+            final_action("确认提交，卡巴斯基", true),
+            Ok(Action::Confirm)
+        );
+    }
+
+    #[test]
+    fn draft_recovery_does_not_override_cancellation_or_invent_text() {
+        for source in [
+            "",
+            "，。  ",
+            "卡巴斯基。",
+            "卡巴斯基，卡巴斯基。",
+            "完毕卡巴斯基",
+        ] {
+            assert_eq!(final_action(source, true), Err(EMPTY_DICTATION.into()));
+        }
+        for source in ["取消", "卡巴斯基，取消。", "先不写，取消卡巴斯基"] {
+            assert_eq!(final_action(source, true), Ok(Action::Cancel));
+        }
+        assert_eq!(
+            final_action("手动停止", false),
+            Ok(Action::Text("手动停止".into()))
+        );
     }
 
     #[test]
