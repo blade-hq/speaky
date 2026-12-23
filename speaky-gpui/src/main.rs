@@ -2016,6 +2016,12 @@ impl Render for Speaky {
                     .child(
                         div()
                             .h(px(74.))
+                            // The transparent macOS title bar overlays the sidebar.
+                            // Keep the brand below the native buttons while windowed.
+                            .when(
+                                cfg!(target_os = "macos") && !window.is_fullscreen(),
+                                |header| header.flex_none().h(px(96.)).pt(px(36.)),
+                            )
                             .flex()
                             .items_center()
                             .px_1()
