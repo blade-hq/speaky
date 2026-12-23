@@ -403,6 +403,7 @@ fn terminal_bundle(bundle: &str) -> bool {
     matches!(
         bundle,
         "dev.herdr.app"
+            | "com.superlogical.rex"
             | "com.apple.Terminal"
             | "com.googlecode.iterm2"
             | "com.mitchellh.ghostty"
@@ -427,12 +428,25 @@ fn focused_field(pid: i32) -> Option<CFType> {
     unsafe {
         let system = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide());
         AXUIElementSetMessagingTimeout(system.as_CFTypeRef(), 0.2);
-        let field = attribute(&system, "AXFocusedUIElement")?;
+        // System-wide AX can return kAXErrorCannotComplete for a focused
+        // terminal even though the application's own AX tree has its editor.
+        // An explicit result owned by a different process is not a miss.
+        let field = attribute(&system, "AXFocusedUIElement").or_else(|| {
+            if frontmost_pid() != Some(pid) {
+                return None;
+            }
+            let app = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid));
+            AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), 0.2);
+            attribute(&app, "AXFocusedUIElement")
+        })?;
         if field.type_of() != AXUIElementGetTypeID() {
             return None;
         }
         let mut owner = 0;
-        (AXUIElementGetPid(field.as_CFTypeRef(), &mut owner) == 0 && owner == pid).then_some(field)
+        (AXUIElementGetPid(field.as_CFTypeRef(), &mut owner) == 0
+            && owner == pid
+            && frontmost_pid() == Some(pid))
+        .then_some(field)
     }
 }
 
@@ -557,6 +571,7 @@ mod tests {
     fn a_terminal_text_area_gets_the_same_guard_as_a_terminal_window() {
         for bundle in [
             "dev.herdr.app",
+            "com.superlogical.rex",
             "com.apple.Terminal",
             "com.mitchellh.ghostty",
             "com.googlecode.iterm2",

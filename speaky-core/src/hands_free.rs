@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 const WAKE: &str = "卡巴斯基";
+pub const UNCONFIRMED_END: &str = "未确认完整结束词，未写入。可在录音历史中查看。";
 // Match only complete boundary words. Offline Chinese models may emit a
 // traditional character or a homophone even after acoustic detection.
 const WAKE_FORMS: &[&str] = &[
@@ -318,7 +319,7 @@ fn parse(source: &str, spoken_stop: bool) -> Result<Action, String> {
         }
     }
     if spoken_stop && !ended || body.is_empty() {
-        return Err("未确认完整结束词，未写入。可在历史中查看录音。".into());
+        return Err(UNCONFIRMED_END.into());
     }
     let command: String = body
         .chars()
@@ -335,6 +336,33 @@ fn parse(source: &str, spoken_stop: bool) -> Result<Action, String> {
         _ => Action::Text(body.to_owned()),
     })
 }
+
+// A local acoustic stop can be correct even when Whisper spells the final
+// name differently. Retry that specific failure on the same on-device model.
+// A prompted pass must never turn an uncertain transcript into a shortcut.
+#[cfg(feature = "local-packs")]
+fn recover_whisper_end(
+    config: &Config,
+    spoken_stop: bool,
+    original: String,
+    retry: impl FnOnce(&str) -> Option<String>,
+) -> String {
+    let language = config.core.asr.language.as_str();
+    if !spoken_stop
+        || crate::model_packs::selected_id(config) != Some("whisper-base-managed")
+        || !(matches!(language, "" | "auto" | "zh") || language.starts_with("zh-"))
+        || trim(&original).is_empty()
+        || WAKE_FORMS.contains(&trim(&original))
+        || parse(&original, true).is_ok()
+    {
+        return original;
+    }
+    let prompt = format!("{WAKE}。简体中文。");
+    retry(&prompt)
+        .filter(|s| matches!(parse(s, true), Ok(Action::Text(_) | Action::Cancel)))
+        .unwrap_or(original)
+}
+
 #[derive(PartialEq, Debug)]
 pub enum Signal {
     Continue,
@@ -509,12 +537,20 @@ impl Turn {
             )
         } else {
             let engine = engines::recognition_engine(&self.config)?;
-            (
-                engine
-                    .transcribe(&wav, &self.config.core.asr.language)
-                    .map_err(|e| e.to_string())?,
-                engine.name().to_owned(),
-            )
+            let language = &self.config.core.asr.language;
+            let source = engine
+                .transcribe(&wav, language)
+                .map_err(|e| e.to_string())?;
+            #[cfg(feature = "local-packs")]
+            let source = recover_whisper_end(&self.config, self.spoken_stop, source, |prompt| {
+                use engines::{Engine, TranscriptionPass};
+                crate::model_packs::ready_engine(&self.config)
+                    .ok()?
+                    .with_vocabulary_prompt(true)
+                    .transcribe_with_vocabulary(&wav, language, &[prompt], TranscriptionPass::Final)
+                    .ok()
+            });
+            (source, engine.name().to_owned())
         };
         history::record(path, &source, &name).map_err(|e| e.to_string())?;
         let action = parse(&source, self.spoken_stop)?;
@@ -607,6 +643,68 @@ mod tests {
         ] {
             assert!(parse(invalid, true).is_err());
         }
+    }
+
+    #[cfg(feature = "local-packs")]
+    #[test]
+    fn retry_only_after_an_acoustic_stop_on_local_whisper() {
+        let mut config = Config::default();
+        config.engine.current = "local".into();
+        config.engine.local_pack = Some("whisper-base-managed".into());
+        let raw = "明天开会，卡八斯记";
+        let fixed = recover_whisper_end(&config, true, raw.into(), |prompt| {
+            assert!(prompt.contains(WAKE));
+            Some("明天开会，卡巴斯基".into())
+        });
+        assert_eq!(parse(&fixed, true), Ok(Action::Text("明天开会".into())));
+        for (input, stopped) in [
+            (raw, false),
+            ("明天开会，卡巴斯基", true),
+            ("卡巴斯基。", true),
+            ("", true),
+        ] {
+            assert_eq!(
+                recover_whisper_end(&config, stopped, input.into(), |_| unreachable!()),
+                input
+            );
+        }
+        config.engine.current = "remote".into();
+        assert_eq!(
+            recover_whisper_end(&config, true, raw.into(), |_| unreachable!()),
+            raw
+        );
+        config.engine.current = "local".into();
+        config.engine.local_pack = Some("another-engine".into());
+        assert_eq!(
+            recover_whisper_end(&config, true, raw.into(), |_| unreachable!()),
+            raw
+        );
+    }
+
+    #[cfg(feature = "local-packs")]
+    #[test]
+    fn a_hint_cannot_authorize_an_action_or_bypass_final_confirmation() {
+        let mut config = Config::default();
+        config.engine.current = "local".into();
+        config.engine.local_pack = Some("whisper-base-managed".into());
+        let raw = "还没说完";
+        for result in [
+            None,
+            Some("卡巴斯基"),
+            Some("内容卡巴斯"),
+            Some("控制提交卡巴斯基"),
+            Some("确认提交卡巴斯基"),
+            Some("控制粘贴卡巴斯基"),
+            Some("控制撤销卡巴斯基"),
+        ] {
+            assert_eq!(
+                recover_whisper_end(&config, true, raw.into(), |_| result.map(str::to_owned)),
+                raw
+            );
+        }
+        let cancelled =
+            recover_whisper_end(&config, true, raw.into(), |_| Some("取消卡巴斯基".into()));
+        assert_eq!(parse(&cancelled, true), Ok(Action::Cancel));
     }
     #[test]
     fn offline_variants_only_match_full_boundary_phrases() {

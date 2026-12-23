@@ -51,6 +51,18 @@ impl Permissions {
         }
     }
 
+    fn check_label(&self) -> &'static str {
+        match (self.checked_at, self.accessibility) {
+            (None, _) => "重新检测",
+            (Some(_), true) => "已授权",
+            (Some(_), false) => "仍未授权",
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.accessibility && self.mic == MicAccess::Authorized
+    }
+
     pub(super) fn external_help(&self) -> &'static str {
         if self.accessibility {
             "辅助功能已授权，可自动粘贴。"
@@ -81,7 +93,34 @@ impl Speaky {
 
     pub(super) fn accessibility_panel(&self, settings: bool, cx: &mut Context<Self>) -> Div {
         let granted = self.permissions.accessibility;
-        let checked = self.permissions.checked_at.is_some();
+        if !settings && self.permissions.ready() {
+            return div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .rounded(px(12.))
+                .bg(rgb(0xe8f3eb))
+                .text_color(rgb(ACCENT))
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .px_4()
+                .py_2()
+                .children(
+                    [
+                        self.permissions.access_label(),
+                        self.permissions.mic.label(),
+                    ]
+                    .map(|label| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(Icon::Check.render(ACCENT))
+                            .child(label)
+                    }),
+                );
+        }
         let path = std::env::current_exe()
             .ok()
             .map(|e| application_path(&e).to_owned());
@@ -95,7 +134,7 @@ impl Speaky {
         } else if settings {
             format!("系统设置 → 隐私与安全性 → 辅助功能，开启「{name}」。")
         } else {
-            format!("当前只能手动粘贴。请在「辅助功能」中开启「{name}」。")
+            format!("要自动粘贴，请在「辅助功能」中开启「{name}」。")
         };
         let color = if granted { ACCENT } else { WARNING };
         let title = div()
@@ -106,57 +145,101 @@ impl Speaky {
             .text_color(rgb(color))
             .child(if granted { Icon::Check } else { Icon::Alert }.render(color))
             .child(self.permissions.access_label());
-        let row = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(
-                div().flex_1().min_w(px(0.)).child(title).child(
+        let row =
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div().flex_1().min_w(px(0.)).child(title).child(
+                        div()
+                            .mt_1()
+                            .text_color(rgb(INK))
+                            .text_size(px(12.))
+                            .child(message),
+                    ),
+                )
+                .child(
                     div()
-                        .mt_1()
-                        .text_color(rgb(INK))
-                        .text_size(px(12.))
-                        .child(message),
-                ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        button(
-                            if checked {
-                                "检测完成"
-                            } else {
-                                "重新检测"
-                            },
-                            false,
-                        )
-                        .id("check-mac-permissions")
-                        .bg(rgb(if granted { 0xe0ede4 } else { 0xffefd7 }))
-                        .text_color(rgb(color))
-                        .on_click(cx.listener(|view, _, _, cx| view.refresh_permissions(true, cx))),
-                    )
-                    .when(!granted, |actions| {
-                        actions.child(
-                            button("打开系统设置", true)
-                                .id("open-mac-accessibility-settings")
-                                .on_click(|_, _, cx| {
-                                    mac_dictation::open_accessibility_settings(cx)
-                                }),
-                        )
-                    }),
-            );
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(settings, |actions| {
+                            actions.child(
+                                button(self.permissions.check_label(), false)
+                                    .id("check-mac-permissions")
+                                    .bg(rgb(if granted { 0xe0ede4 } else { 0xffefd7 }))
+                                    .text_color(rgb(color))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.refresh_permissions(true, cx)
+                                    })),
+                            )
+                        })
+                        .when(!granted, |actions| {
+                            actions.child(
+                                button("打开系统设置", true)
+                                    .id("open-mac-accessibility-settings")
+                                    .on_click(|_, _, cx| {
+                                        mac_dictation::open_accessibility_settings(cx)
+                                    }),
+                            )
+                        }),
+                );
+        let complete = granted && (settings || self.permissions.ready());
         div()
             .rounded(px(12.))
             .border_1()
-            .border_color(rgb(if granted { BORDER } else { 0xf0d4a7 }))
-            .bg(rgb(if granted { 0xf1f8f3 } else { 0xfff8ec }))
+            .border_color(rgb(if complete { BORDER } else { 0xf0d4a7 }))
+            .bg(rgb(if complete { 0xf1f8f3 } else { 0xfff8ec }))
             .px_4()
             .py_3()
             .child(row)
+            .when(!settings, |panel| {
+                let mic = self.permissions.mic;
+                let allowed = mic == MicAccess::Authorized;
+                let color = if allowed { ACCENT } else { WARNING };
+                panel.child(
+                    div()
+                        .mt_2()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgb(0xf0d4a7))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_color(rgb(color))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if allowed { Icon::Check } else { Icon::Alert }.render(color))
+                                .child(mic.label()),
+                        )
+                        .when(mic == MicAccess::NotDetermined, |row| {
+                            row.child(
+                                button("允许麦克风", true)
+                                    .id("allow-mic-home")
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.spawn(async move |entity, cx| {
+                                            crate::onboarding::microphone_permission().await;
+                                            let _ = entity.update(cx, |view, cx| view.refresh_permissions(false, cx));
+                                        }).detach();
+                                    })),
+                            )
+                        })
+                        .when(matches!(mic, MicAccess::Unknown | MicAccess::Denied), |row| {
+                            row.child(
+                                button("打开麦克风设置", true)
+                                    .id("mic-settings-home")
+                                    .on_click(|_, _, cx| cx.open_url(crate::onboarding::MIC_SETTINGS)),
+                            )
+                        }),
+                )
+            })
             .when(!granted && settings, |area| {
                 area.when_some(path, |area, path| {
                     area.child(
@@ -232,7 +315,9 @@ mod tests {
     fn a_manual_check_gives_feedback_even_when_nothing_changed() {
         let now = Instant::now();
         let mut p = state(false);
+        assert_eq!(p.check_label(), "重新检测");
         assert!(p.update(state(false), true, now));
+        assert_eq!(p.check_label(), "仍未授权");
         assert!(p.checked_at.is_some());
         assert!(!p.update(state(false), false, now + Duration::from_secs(2)));
         assert!(p.update(state(false), false, now + FEEDBACK));
@@ -240,6 +325,28 @@ mod tests {
         p.update(state(false), true, now + FEEDBACK);
         p.update(state(true), false, now + FEEDBACK);
         assert!(p.checked_at.is_none());
+        assert_eq!(p.check_label(), "重新检测");
+        p.update(state(true), true, now + FEEDBACK);
+        assert_eq!(p.check_label(), "已授权");
+    }
+
+    #[test]
+    fn ready_requires_both_permissions() {
+        for mic in [
+            MicAccess::NotDetermined,
+            MicAccess::Denied,
+            MicAccess::Restricted,
+            MicAccess::Unknown,
+            MicAccess::Authorized,
+        ] {
+            for accessibility in [true, false] {
+                let p = Permissions {
+                    mic,
+                    ..state(accessibility)
+                };
+                assert_eq!(p.ready(), accessibility && mic == MicAccess::Authorized);
+            }
+        }
     }
 
     #[test]

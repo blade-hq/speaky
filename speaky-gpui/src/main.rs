@@ -1607,9 +1607,7 @@ impl Speaky {
                 .when(wide, |header| header.child(self.header_wave.clone())),
         );
         #[cfg(target_os = "macos")]
-        let home = home.when(!self.permissions.accessibility, |page| {
-            page.child(self.accessibility_panel(false, cx))
-        });
+        let home = home.child(self.accessibility_panel(false, cx));
         home.child(
             div()
                 .flex()
@@ -2318,6 +2316,25 @@ impl Render for Speaky {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-target")) {
+        objc::rc::autoreleasepool(|| {
+            let result = if mac_dictation::locked() {
+                "屏幕已锁定。".to_owned()
+            } else {
+                match mac_dictation::Target::capture() {
+                    Ok(Some(target)) => target
+                        .require_current()
+                        .map(|_| "已找到并复核前台输入目标。".to_owned())
+                        .unwrap_or_else(|error| error),
+                    Ok(None) => "请先聚焦其他应用的输入框。".to_owned(),
+                    Err(error) => error,
+                }
+            };
+            println!("{result}");
+        });
+        return;
+    }
     // Launch via `open -n ... --args --check-permissions` to query this signed
     // app's identity, without registering hotkeys or loading audio devices.
     #[cfg(target_os = "macos")]

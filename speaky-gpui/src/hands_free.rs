@@ -496,6 +496,10 @@ impl Speaky {
                 {
                     "已取消写入，录音已保存。".into()
                 } else {
+                    if matches!(&result, Err(e) if e == speaky_core::hands_free::UNCONFIRMED_END) {
+                        let _ =
+                            clipboard_notice::notify(cx, speaky_core::hands_free::UNCONFIRMED_END);
+                    }
                     result
                         .and_then(|(action, notice)| {
                             let target = target.unwrap_or(Ok(None));
