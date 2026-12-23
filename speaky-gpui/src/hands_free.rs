@@ -376,8 +376,8 @@ impl Speaky {
                 return;
             }
             let before = listener.rescue_status();
-            let prefix = listener.poll();
-            if prefix.is_some()
+            let wake = listener.poll();
+            if wake.is_some()
                 || self
                     .voice
                     .reconnect
@@ -390,7 +390,7 @@ impl Speaky {
             if before != listener.rescue_status() {
                 cx.notify();
             }
-            if let Some(prefix) = prefix {
+            if let Some(wake) = wake {
                 #[cfg(target_os = "macos")]
                 if matches!(Target::capture(),Err(e) if e==mac_dictation::SECURE) {
                     self.voice.pending = None;
@@ -410,7 +410,7 @@ impl Speaky {
                     .listener
                     .take()
                     .unwrap()
-                    .begin(draft.clone(), &prefix);
+                    .begin(draft.clone(), &wake);
                 #[cfg(target_os = "macos")]
                 {
                     self.mac_delivery = None;

@@ -28,6 +28,34 @@ const WAKE_FORMS: &[&str] = &[
     "卡拉司機",
 ];
 const RATE: usize = 16000;
+// The streaming decoder reports the last wake syllable a few hundred ms
+// late. Keep the start of connected speech without waiting for a pause.
+// Never use absolute decoder timestamps: they reset during long idle periods.
+const WAKE_CONTEXT: usize = RATE * 320 / 1000;
+const WAKE_STEP: usize = RATE * 65 / 1000;
+
+// A clipped final syllable immediately followed by a pause can be
+// transcribed as a stray digit. Shorten the pre-roll only when *every*
+// 20 ms frame of its second half is quiet relative to the first half.
+// This decision uses already-buffered samples and never waits for speech.
+fn wake_prefix(tail: &mut VecDeque<i16>) -> Vec<i16> {
+    if tail.len() == WAKE_CONTEXT {
+        let half = WAKE_CONTEXT / 2;
+        let (before, after) = tail.make_contiguous().split_at(half);
+        let mean = |frame: &[i16]| {
+            frame
+                .iter()
+                .map(|s| s.unsigned_abs() as usize)
+                .sum::<usize>()
+                / frame.len()
+        };
+        let level = mean(before);
+        if after.chunks(RATE / 50).all(|frame| mean(frame) * 8 < level) {
+            tail.drain(..half);
+        }
+    }
+    tail.drain(..).collect()
+}
 
 #[cfg(target_os = "macos")]
 mod rescue;
@@ -110,8 +138,11 @@ impl Detector {
         let release = (-(pcm.len() as f32) / RATE as f32).exp();
         self.peak = level.max(self.peak * release);
         let gain = (9000.0 / self.peak.max(1.)).clamp(1., 8.);
-        self.tail.extend(pcm);
-        self.tail.drain(..self.tail.len().saturating_sub(2560));
+        if !self.ending {
+            self.tail.extend(pcm);
+            self.tail
+                .drain(..self.tail.len().saturating_sub(WAKE_CONTEXT));
+        }
         let audio: Vec<_> = pcm.iter().map(|&s| s as f32 * gain / 32768.).collect();
         self.stream.accept_waveform(RATE as i32, &audio);
         while self.model.is_ready(&self.stream) {
@@ -121,9 +152,7 @@ impl Detector {
                 .get_result(&self.stream)
                 .filter(|r| !r.keyword.is_empty())
             {
-                // Decoder timestamps restart after silence. Retain only the
-                // short detection lag, never a timestamp-relative idle clip.
-                let prefix = self.tail.drain(..).collect();
+                let prefix = wake_prefix(&mut self.tail);
                 self.stream = self.model.create_stream();
                 self.peak = 0.;
                 if !self.ending && hit.keyword == WAKE && !self.verified() {
@@ -174,6 +203,27 @@ pub(crate) fn test_wake(device: Option<&str>, pcm: &[i16]) -> Result<&'static st
         }
     }
     Ok(result)
+}
+
+/// Original audio from the wake boundary through the latest microphone
+/// callback. Only the part already inspected by the wake detector is skipped
+/// by the stop detector. Both local and streaming ASR start at sample zero.
+pub struct WakeAudio {
+    frames: Vec<i16>,
+    inspected: usize,
+}
+
+fn detect_wake(pcm: &[i16], mut feed: impl FnMut(&[i16]) -> Option<Vec<i16>>) -> Option<WakeAudio> {
+    // A busy UI can leave many callbacks in a single poll. Anchor the
+    // pre-roll at the actual hit, not at the end of that entire backlog.
+    for (i, chunk) in pcm.chunks(WAKE_STEP).enumerate() {
+        if let Some(mut frames) = feed(chunk) {
+            let inspected = frames.len();
+            frames.extend_from_slice(&pcm[i * WAKE_STEP + chunk.len()..]);
+            return Some(WakeAudio { frames, inspected });
+        }
+    }
+    None
 }
 
 pub struct Listener {
@@ -246,27 +296,29 @@ impl Listener {
     pub fn stalled(&self) -> bool {
         self.last_input.elapsed().as_secs() >= 3
     }
-    pub fn poll(&mut self) -> Option<Vec<i16>> {
+    pub fn poll(&mut self) -> Option<WakeAudio> {
         let pcm = self.mic.pending_audio();
         if pcm.is_empty() {
             return None;
         }
         self.last_input = std::time::Instant::now();
-        let direct = self
-            .detector
-            .feed(&pcm)
-            .and_then(|(word, prefix)| (word == WAKE).then_some(prefix));
-        #[cfg(target_os = "macos")]
-        let direct = direct.or_else(|| self.rescue.as_mut()?.feed(&pcm));
-        direct
+        detect_wake(&pcm, |chunk| {
+            let direct = self
+                .detector
+                .feed(chunk)
+                .and_then(|(word, prefix)| (word == WAKE).then_some(prefix));
+            #[cfg(target_os = "macos")]
+            let direct = direct.or_else(|| self.rescue.as_mut()?.feed(chunk));
+            direct
+        })
     }
-    pub fn begin(mut self, path: PathBuf, prefix: &[i16]) -> (session::DurableRecorder, Turn) {
+    pub fn begin(mut self, path: PathBuf, wake: &WakeAudio) -> (session::DurableRecorder, Turn) {
         if let Some(mut v) = self.detector.verifier.take() {
             v.clear();
             self.ending.verifier = Some(v);
         }
-        self.mic.promote(prefix);
-        let turn = Turn::new(self.ending, self.config, prefix.len());
+        self.mic.promote(&wake.frames);
+        let turn = Turn::new(self.ending, self.config, wake.inspected);
         #[cfg(target_os = "macos")]
         let mut turn = turn;
         #[cfg(target_os = "macos")]
@@ -566,6 +618,71 @@ impl Turn {
 mod tests {
     use super::*;
     #[test]
+    fn delayed_poll_keeps_the_sentence_once_and_exposes_unseen_audio_to_stop() {
+        let samples: Vec<_> = (0..(WAKE_STEP * 9 + 73) as i16).collect();
+        let hit = WAKE_STEP * 6;
+        let mut seen = 0;
+        let wake = detect_wake(&samples, |chunk| {
+            assert!(chunk.len() <= WAKE_STEP);
+            seen += chunk.len();
+            (seen == hit).then(|| samples[hit - WAKE_CONTEXT..hit].to_vec())
+        })
+        .unwrap();
+        assert_eq!(seen, hit);
+        assert_eq!(wake.frames, samples[hit - WAKE_CONTEXT..]);
+        assert_eq!(&wake.frames[wake.inspected..], &samples[hit..]);
+        assert!(detect_wake(&samples, |_| None).is_none());
+        assert!(detect_wake(&[], |_| unreachable!()).is_none());
+    }
+
+    #[test]
+    fn partial_first_buffer_has_no_invented_leading_samples() {
+        let wake = detect_wake(&[31, 32, 33], |chunk| Some(chunk.to_vec())).unwrap();
+        assert_eq!(wake.frames, [31, 32, 33]);
+        assert_eq!(wake.inspected, 3);
+    }
+
+    #[test]
+    #[ignore = "requires the installed keyword model and synthetic continuous speech"]
+    fn joined_speech_survives_a_late_poll_and_recorder_handoff() {
+        let dir = PathBuf::from(std::env::var_os("SPEAKY_SAMPLES").unwrap());
+        let audio: Vec<i16> = std::fs::read(dir.join("0-170-18.pcm"))
+            .unwrap()
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        for silence in [0, RATE * 4, RATE * 17] {
+            let mut stream = vec![0; silence];
+            stream.extend_from_slice(&audio);
+            stream.extend([0; RATE]);
+            let mut expected = None;
+            for batch in [WAKE_STEP, 8 * WAKE_STEP] {
+                let mut detector = Detector::load(false).unwrap();
+                let mut chunks = stream.chunks(batch);
+                let wake = chunks
+                    .by_ref()
+                    .find_map(|pcm| {
+                        detect_wake(pcm, |chunk| detector.feed(chunk).map(|(_, prefix)| prefix))
+                    })
+                    .expect("connected speech should wake");
+                let recorder = AudioRecorder::new(None, 1.).unwrap();
+                // A microphone callback races with target selection.
+                recorder.simulate_input(chunks.next().unwrap());
+                recorder.promote(&wake.frames);
+                for chunk in chunks {
+                    recorder.simulate_input(chunk);
+                }
+                let kept = recorder.since(0);
+                assert_eq!(wake.inspected, WAKE_CONTEXT);
+                assert!(stream.ends_with(&kept));
+                assert!(kept.len() <= audio.len() + RATE);
+                assert_eq!(recorder.since(wake.inspected), kept[wake.inspected..]);
+                assert_eq!(expected.get_or_insert(kept.len()), &kept.len());
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires local MLX, speaker profile and symmetric start/stop PCM clips"]
     #[cfg(target_os = "macos")]
     fn mixed_turns() {
@@ -622,6 +739,21 @@ mod tests {
             r.reset(false);
         }
         assert_eq!(passed, 3);
+    }
+
+    #[test]
+    fn pre_roll_shortens_only_during_a_sustained_relative_pause() {
+        let half = WAKE_CONTEXT / 2;
+        for level in [80, 8000, 32000] {
+            let mut audio = vec![level; half];
+            audio.extend(vec![level / 16; half]);
+            assert_eq!(wake_prefix(&mut audio.clone().into()), &audio[half..]);
+            audio[half..half + RATE / 50].fill(-level / 2);
+            assert_eq!(wake_prefix(&mut audio.clone().into()), audio);
+        }
+        let mut short = VecDeque::from([i16::MIN, 0, 0]);
+        assert_eq!(wake_prefix(&mut short), [i16::MIN, 0, 0]);
+        assert!(short.is_empty());
     }
 
     #[test]
@@ -981,6 +1113,7 @@ mod tests {
             (10, ""),
             (11, "控制提交"),
             (12, "确认提交"),
+            (18, "帮我打开浏览器"),
         ] {
             let mut d = Detector::load(false).unwrap();
             let data = std::fs::read(format!(

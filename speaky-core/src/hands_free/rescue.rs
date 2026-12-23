@@ -1,5 +1,5 @@
 //! Optional parallel wake path. No microphone, cloud or ASR access in the worker.
-use super::{Detector, RATE, WAKE};
+use super::{Detector, RATE, WAKE, WAKE_CONTEXT, WAKE_STEP};
 use crate::{config::Config, speaker::Verifier};
 use std::{
     collections::VecDeque,
@@ -24,7 +24,11 @@ enum Reply {
     Ready,
     #[cfg(test)]
     Separated,
-    Hit(usize, Instant),
+    Hit {
+        end: usize,
+        queued: Instant,
+        context: usize,
+    },
 }
 
 pub(super) struct Rescue {
@@ -86,11 +90,16 @@ impl Rescue {
                 Ok(Reply::Ready) => self.ready = true,
                 #[cfg(test)]
                 Ok(Reply::Separated) => self.separated += 1,
-                Ok(Reply::Hit(end, queued)) => {
+                Ok(Reply::Hit {
+                    end,
+                    queued,
+                    context,
+                }) => {
                     let age = self.total.saturating_sub(end);
                     if age <= MAX_AGE && queued.elapsed() <= Duration::from_millis(400) {
-                        // Keep the same 160 ms pre-roll plus speech during inference.
-                        let start = self.tail.len().saturating_sub(age + 2560);
+                        // Include the remainder of the worker's window and the
+                        // speech that arrived while it was running, exactly once.
+                        let start = self.tail.len().saturating_sub(age + context);
                         return Some(self.tail.range(start..).copied().collect());
                     }
                 }
@@ -143,9 +152,9 @@ fn varying_sound(pcm: &[i16]) -> bool {
 
 // Verify the same separated track that produced the keyword. A different
 // speaker saying the word over the owner's ordinary speech must not qualify.
-fn matched(detector: &mut Detector, track: &[i16]) -> bool {
+fn matched_context(detector: &mut Detector, track: &[i16]) -> Option<usize> {
     if track.iter().all(|v| *v == 0) {
-        return false;
+        return None;
     }
     detector.stream = detector.model.create_stream();
     detector.tail.clear();
@@ -153,12 +162,21 @@ fn matched(detector: &mut Detector, track: &[i16]) -> bool {
     detector.verifier.as_mut().unwrap().clear();
     let mut padded = track.to_vec();
     padded.resize(WINDOW + 3200, 0);
-    for (i, chunk) in padded.chunks(1040).enumerate() {
-        if let Some((word, _)) = detector.feed(chunk) {
-            return word == WAKE && (i + 1) * 1040 + 4800 >= WINDOW;
+    for (i, chunk) in padded.chunks(WAKE_STEP).enumerate() {
+        if let Some((word, prefix)) = detector.feed(chunk) {
+            let hit = i * WAKE_STEP + chunk.len();
+            // Synthetic trailing silence is neither a real pause nor part of
+            // the recording. In that case use the full lookback at the hit.
+            let lookback = if hit > WINDOW {
+                WAKE_CONTEXT
+            } else {
+                prefix.len()
+            };
+            return (word == WAKE && hit + 4800 >= WINDOW)
+                .then(|| (WINDOW + lookback).saturating_sub(hit));
         }
     }
-    false
+    None
 }
 
 fn needs_separation(similarity: Option<f32>, ending: bool) -> bool {
@@ -216,8 +234,15 @@ fn worker(
                     .chunks_exact(2)
                     .map(|c| i16::from_le_bytes([c[0], c[1]]))
                     .collect();
-                if matched(&mut detector, &track) {
-                    if output.send(Reply::Hit(frame.end, frame.queued)).is_err() {
+                if let Some(context) = matched_context(&mut detector, &track) {
+                    if output
+                        .send(Reply::Hit {
+                            end: frame.end,
+                            queued: frame.queued,
+                            context,
+                        })
+                        .is_err()
+                    {
                         return Ok(());
                     }
                     break;
@@ -276,15 +301,32 @@ mod tests {
             #[cfg(test)]
             separated: 0,
         };
-        output.send(Reply::Hit(0, Instant::now())).unwrap();
+        let hit = |end, queued| Reply::Hit {
+            end,
+            queued,
+            context: WAKE_CONTEXT,
+        };
+        output.send(hit(0, Instant::now())).unwrap();
         assert!(r.feed(&vec![1; MAX_AGE + 1]).is_none());
         output
-            .send(Reply::Hit(r.total, Instant::now() - Duration::from_secs(1)))
+            .send(hit(r.total, Instant::now() - Duration::from_secs(1)))
             .unwrap();
         assert!(r.feed(&[1]).is_none());
-        output.send(Reply::Hit(r.total, Instant::now())).unwrap();
-        assert_eq!(r.feed(&[2; 520]).unwrap().len(), 2560 + 520);
-        output.send(Reply::Hit(r.total, Instant::now())).unwrap();
+        output.send(hit(r.total, Instant::now())).unwrap();
+        let kept = r.feed(&[2; 520]).unwrap();
+        assert_eq!(kept.len(), WAKE_CONTEXT + 520);
+        assert_eq!(&kept[WAKE_CONTEXT..], &[2; 520]);
+        output
+            .send(Reply::Hit {
+                end: r.total,
+                queued: Instant::now(),
+                context: WAKE_CONTEXT + 320,
+            })
+            .unwrap();
+        let kept = r.feed(&[3; 320]).unwrap();
+        assert_eq!(kept.len(), WAKE_CONTEXT + 320 + 320);
+        assert!(kept.ends_with(&[3; 320]));
+        output.send(hit(r.total, Instant::now())).unwrap();
         r.reset(false);
         assert!(r.feed(&[1]).is_none());
         drop(output);

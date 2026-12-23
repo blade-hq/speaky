@@ -399,6 +399,27 @@ mod tests {
         })
     }
     #[test]
+    fn consecutive_rex_pastes_are_single_line_and_restore_the_original() {
+        isolated(|board| {
+            let rex = PasteKind::for_bundle("com.superlogical.rex");
+            write(board, "剪贴板原文");
+            for (source, expected) in [
+                ("第一句校验", "第一句校验"),
+                ("第二句分行\n保留内容", "第二句分行 保留内容"),
+                ("第三句 📝", "第三句 📝"),
+                ("第四句\r\n\r\n合并测试", "第四句 合并测试"),
+                ("第五句完成\n", "第五句完成"),
+            ] {
+                let payload = rex.prepare(source).unwrap();
+                let clipboard = Pasteboard::on(board, &payload).unwrap();
+                assert_eq!(read(board).as_deref(), Some(expected));
+                assert!(clipboard.was_read());
+                drop(clipboard);
+                assert_eq!(read(board).as_deref(), Some("剪贴板原文"));
+            }
+        });
+    }
+    #[test]
     fn new_copy_wins_and_rapid_pastes_do_not_restore_transcript() {
         isolated(|board| {
             write(board, "original");

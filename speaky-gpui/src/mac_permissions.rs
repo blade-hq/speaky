@@ -153,10 +153,9 @@ impl Speaky {
             .unwrap_or("Speaky");
         let message = if granted {
             format!("听写结束后，{name} 可以将文字粘贴到其他应用。")
-        } else if settings {
-            format!("系统设置 → 隐私与安全性 → 辅助功能，开启「{name}」。")
         } else {
-            format!("要自动粘贴，请在「辅助功能」中开启「{name}」。")
+            // The destination has different titles across macOS releases.
+            format!("请在系统权限列表中开启「{name}」，以便自动粘贴。")
         };
         let color = if granted { ACCENT } else { WARNING };
         let title = div()
@@ -238,28 +237,36 @@ impl Speaky {
                                 .gap_1p5()
                                 .text_color(rgb(color))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(if allowed { Icon::Check } else { Icon::Alert }.render(color))
+                                .child(
+                                    if allowed { Icon::Check } else { Icon::Alert }.render(color),
+                                )
                                 .child(mic.label()),
                         )
                         .when(mic == MicAccess::NotDetermined, |row| {
-                            row.child(
-                                button("允许麦克风", true)
-                                    .id("allow-mic-home")
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.spawn(async move |entity, cx| {
-                                            crate::onboarding::microphone_permission().await;
-                                            let _ = entity.update(cx, |view, cx| view.refresh_permissions(false, cx));
-                                        }).detach();
-                                    })),
-                            )
+                            row.child(button("允许麦克风", true).id("allow-mic-home").on_click(
+                                cx.listener(|_, _, _, cx| {
+                                    cx.spawn(async move |entity, cx| {
+                                        crate::onboarding::microphone_permission().await;
+                                        let _ = entity.update(cx, |view, cx| {
+                                            view.refresh_permissions(false, cx)
+                                        });
+                                    })
+                                    .detach();
+                                }),
+                            ))
                         })
-                        .when(matches!(mic, MicAccess::Unknown | MicAccess::Denied), |row| {
-                            row.child(
-                                button("打开麦克风设置", true)
-                                    .id("mic-settings-home")
-                                    .on_click(|_, _, cx| cx.open_url(crate::onboarding::MIC_SETTINGS)),
-                            )
-                        }),
+                        .when(
+                            matches!(mic, MicAccess::Unknown | MicAccess::Denied),
+                            |row| {
+                                row.child(
+                                    button("打开麦克风设置", true)
+                                        .id("mic-settings-home")
+                                        .on_click(|_, _, cx| {
+                                            cx.open_url(crate::onboarding::MIC_SETTINGS)
+                                        }),
+                                )
+                            },
+                        ),
                 )
             })
             .when(!granted && settings, |area| {
@@ -272,12 +279,9 @@ impl Speaky {
                             .gap_2()
                             .text_color(rgb(MUTED))
                             .text_size(px(12.))
-                            .child(
-                                div()
-                                    .min_w(px(0.))
-                                    .flex_1()
-                                    .child("列表里没有？点「＋」添加应用。如果已打开仍未授权，请移除旧条目后重新添加。"),
-                            )
+                            .child(div().min_w(px(0.)).flex_1().child(
+                                "找不到应用？点「在访达中显示」，把选中的应用拖入权限列表。",
+                            ))
                             .child(
                                 button("在访达中显示", false)
                                     .id("reveal-mac-application")

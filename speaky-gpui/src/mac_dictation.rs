@@ -13,6 +13,7 @@ use objc::{
     sel, sel_impl,
 };
 use std::{
+    borrow::Cow,
     ffi::c_void,
     ptr,
     time::{Duration, Instant},
@@ -121,7 +122,7 @@ pub(super) struct Target {
     pid: i32,
     field: CFType,
     window_scope: bool,
-    terminal: bool,
+    paste_kind: PasteKind,
 }
 
 impl Target {
@@ -141,13 +142,13 @@ impl Target {
             editable = editor(field.as_ref())?;
         }
         let bundle = bundle_id(pid).unwrap_or_default();
-        let terminal = terminal_bundle(&bundle);
+        let paste_kind = PasteKind::for_bundle(&bundle);
         if editable {
             return Ok(field.map(|field| Self {
                 pid,
                 field,
                 window_scope: false,
-                terminal,
+                paste_kind,
             }));
         }
 
@@ -159,7 +160,7 @@ impl Target {
                 pid,
                 field,
                 window_scope: true,
-                terminal,
+                paste_kind,
             }));
         }
         Err(NO_EDITOR.into())
@@ -195,9 +196,11 @@ impl Target {
         cx: &mut gpui::Context<crate::Speaky>,
     ) -> Result<&'static str, String> {
         self.require_current()?;
-        if self.terminal && !terminal_text_safe(text) {
-            return Err("转写含换行或控制字符，已阻止自动粘贴到终端。".into());
-        }
+        let payload = self
+            .paste_kind
+            .prepare(text)
+            .ok_or("转写含换行或控制字符，已阻止自动粘贴到终端。")?;
+        let text = payload.as_ref();
         // A successful AX setter can be ignored by custom text editors.
         // Deliver through the editor's regular paste command instead.
         let expected = if self.window_scope {
@@ -399,20 +402,49 @@ fn bundle_id(pid: i32) -> Option<String> {
 
 // A terminal can expose an editable AXTextArea. Its normal paste command
 // may execute a line even though Speaky never sent a Return keystroke.
-fn terminal_bundle(bundle: &str) -> bool {
-    matches!(
-        bundle,
-        "dev.herdr.app"
-            | "com.superlogical.rex"
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PasteKind {
+    Editor,
+    Terminal,
+    Rex,
+}
+
+impl PasteKind {
+    fn for_bundle(bundle: &str) -> Self {
+        match bundle {
+            "com.superlogical.rex" => Self::Rex,
+            "dev.herdr.app"
             | "com.apple.Terminal"
             | "com.googlecode.iterm2"
             | "com.mitchellh.ghostty"
-            | "dev.warp.Warp-Stable"
-    )
-}
+            | "dev.warp.Warp-Stable" => Self::Terminal,
+            _ => Self::Editor,
+        }
+    }
 
-fn terminal_text_safe(text: &str) -> bool {
-    !text.chars().any(char::is_control)
+    fn prepare(self, text: &str) -> Option<Cow<'_, str>> {
+        if self == Self::Editor {
+            return Some(Cow::Borrowed(text));
+        }
+        // ASR can insert line breaks mid-dictation. Fold only the copy sent to
+        // Rex. Never send Return, a bare CR, a tab, or terminal escape codes.
+        let payload = if self == Self::Rex && text.contains('\n') {
+            let single = text
+                .lines()
+                .map(|line| line.trim_matches(' '))
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            Cow::Owned(single)
+        } else {
+            Cow::Borrowed(text)
+        };
+        (!payload.trim().is_empty()
+            && !payload
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')))
+        .then_some(payload)
+    }
 }
 
 fn frontmost_pid() -> Option<i32> {
@@ -577,12 +609,40 @@ mod tests {
             "com.googlecode.iterm2",
             "dev.warp.Warp-Stable",
         ] {
-            assert!(terminal_bundle(bundle));
+            let kind = PasteKind::for_bundle(bundle);
+            assert_ne!(kind, PasteKind::Editor);
+            assert!(kind.prepare("保留这一句 📝").is_some());
+            for input in [
+                "命令\r",
+                "命令\t",
+                "换行\n\t",
+                "转义\x1b",
+                "\0",
+                "a\u{2028}b",
+                "a\u{2029}b",
+            ] {
+                assert!(kind.prepare(input).is_none());
+            }
         }
-        assert!(!terminal_bundle("com.apple.TextEdit"));
-        assert!(terminal_text_safe("保留这一句 📝"));
-        for input in ["一行\n另一行", "一行\r", "命令\t", "转义\x1b"] {
-            assert!(!terminal_text_safe(input));
+    }
+
+    #[test]
+    fn only_rex_folds_asr_line_breaks_and_never_sends_return() {
+        let rex = PasteKind::for_bundle("com.superlogical.rex");
+        let other = PasteKind::for_bundle("com.apple.Terminal");
+        let editor = PasteKind::for_bundle("com.apple.TextEdit");
+        for source in [
+            "第一句\n第二句",
+            "第一句 \r\n  第二句\n",
+            "\n第一句\n\n第二句",
+        ] {
+            assert_eq!(rex.prepare(source).as_deref(), Some("第一句 第二句"));
+            assert!(other.prepare(source).is_none());
+            assert_eq!(editor.prepare(source).as_deref(), Some(source));
+        }
+        assert_eq!(rex.prepare("git\nstatus").as_deref(), Some("git status"));
+        for input in ["\n\r\n", "a\r\rb\n", "a\x1b[201~\nb", "a\u{85}b"] {
+            assert!(rex.prepare(input).is_none());
         }
     }
 

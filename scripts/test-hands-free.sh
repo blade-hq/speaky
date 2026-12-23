@@ -17,7 +17,9 @@ sample 9 '卡巴斯基打开浏览器说完了卡巴斯基'
 sample 10 '卡巴斯基，先别发送，取消卡巴斯基'
 sample 13 '卡巴斯基，明天上午开会，卡巴斯基'
 sample 14 '卡巴斯基打开浏览器卡巴斯基'
+sample 18 '卡巴斯基帮我打开浏览器卡巴斯基'
 cargo test --locked -p speaky-core hands_free::tests::replay -- --ignored
+cargo test --locked -p speaky-core hands_free::tests::joined_speech_survives_a_late_poll_and_recorder_handoff -- --ignored
 if test -f "$profile/speaker/campplus.onnx"; then
   # Use the generic model only. Enroll a temporary synthetic voice, never
   # read a real profile or write to its directory.
